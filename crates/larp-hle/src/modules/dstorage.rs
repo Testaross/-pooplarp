@@ -363,6 +363,8 @@ const STAGING: u64 = 32 << 20;
 /// Maximum smaller requests that may bypass a blocked minimum-virtual-time
 /// winner before `Lanes::start` pauses bypasses so in-flight staging drains.
 const MAX_HOL_BYPASS: usize = 4;
+/// Limit idle pending-command capacity per lane; do not retain burst outliers.
+const PENDING_KEEP_BYTES: usize = 256 << 10;
 
 #[derive(Clone, Copy)]
 struct BlockedWinner {
@@ -458,7 +460,9 @@ fn total_ram_gib() -> Option<u64> {
 /// `GlobalMemoryStatusEx` rounds `ullTotalPhys >> 30` down, so 16/24/32/64 GiB
 /// hosts typically report 15/23/31/63 GiB) prevents thread/allocator pressure
 /// on high-core-count, 16–32 GiB PCs while workers run at
-/// `THREAD_PRIORITY_BELOW_NORMAL`. Explicit `LARP_DSTORAGE_WORKERS` /
+/// `THREAD_PRIORITY_BELOW_NORMAL`. The default on <=16 logical CPUs is
+/// additionally capped at eight workers for gameplay scheduling headroom.
+/// Explicit `LARP_DSTORAGE_WORKERS` /
 /// `DARNER_DSTORAGE_WORKERS` stays uncapped by RAM (`clamp(1, 64)`).
 fn memory_cap(ram_gib: Option<u64>) -> usize {
     match ram_gib {
@@ -472,7 +476,11 @@ fn memory_cap(ram_gib: Option<u64>) -> usize {
 }
 
 fn dstorage_workers_for(ram_gib: Option<u64>, parallelism: usize) -> usize {
-    parallelism.max(1).min(memory_cap(ram_gib))
+    // On mainstream <=16-logical-CPU hosts, leave more scheduling headroom
+    // for the title's simulation threads. AVX2 BCPack reduces decode work;
+    // preserve the existing RAM tiers and explicit worker-count overrides.
+    let cpu_cap = if parallelism <= 16 { parallelism.clamp(1, 8) } else { parallelism };
+    cpu_cap.min(memory_cap(ram_gib))
 }
 
 /// The scheduler, with its workers started on first use; `None` if not
@@ -732,7 +740,7 @@ impl Lanes {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
         let now = Stamp::now();
-        for command in std::mem::take(&mut lane.unsubmitted) {
+        for command in lane.unsubmitted.drain(..) {
             let seq = self.next_seq;
             self.next_seq += 1;
             match command {
@@ -742,6 +750,9 @@ impl Lanes {
                     lane.statuses.push_back((seq, status));
                 }
             }
+        }
+        if lane.unsubmitted.capacity() > PENDING_KEEP_BYTES / size_of::<Command>() {
+            lane.unsubmitted = Vec::new();
         }
         lane.flush();
         stats::depth(self.lanes.values().map(|l| l.reads.len()).sum());
@@ -1491,15 +1502,44 @@ mod queue_tests {
     }
 
     #[test]
+    fn submit_reuses_bounded_pending_capacity_without_changing_order() {
+        let mut lanes = test_lanes(32 << 20);
+        lanes.lanes.insert(1, Lane::new(0, 8));
+        let lane = lanes.lanes.get_mut(&1).unwrap();
+        lane.unsubmitted.reserve_exact(8);
+        let ptr = lane.unsubmitted.as_ptr();
+        for batch in 0..3u64 {
+            let lane = lanes.lanes.get_mut(&1).unwrap();
+            for item in 0..4u64 {
+                let mut request = test_req(16, 0);
+                request.tag = batch * 4 + item;
+                lane.unsubmitted.push(Command::Read(request, None));
+            }
+            lanes.submit(1);
+            assert!(lanes.lanes[&1].unsubmitted.is_empty());
+            assert_eq!(lanes.lanes[&1].unsubmitted.as_ptr(), ptr);
+        }
+        assert_eq!(lanes.next_seq, 12);
+        let lane = lanes.lanes.get_mut(&1).unwrap();
+        assert!(lane.reads.iter().enumerate().all(|(i, (seq, req, _, _))| *seq == i as u64 && req.tag == i as u64));
+        lane.unsubmitted.reserve_exact(PENDING_KEEP_BYTES / size_of::<Command>() + 1);
+        lanes.submit(1);
+        assert_eq!(lanes.lanes[&1].unsubmitted.capacity(), 0);
+        assert_eq!(lanes.next_seq, 12);
+    }
+
+    #[test]
     fn dstorage_workers_are_capped_by_installed_memory() {
         assert_eq!(dstorage_workers_for(Some(15), 16), 4);
         assert_eq!(dstorage_workers_for(Some(16), 16), 4);
         assert_eq!(dstorage_workers_for(Some(17), 16), 6);
         assert_eq!(dstorage_workers_for(Some(23), 16), 6);
         assert_eq!(dstorage_workers_for(Some(24), 16), 6);
-        assert_eq!(dstorage_workers_for(Some(25), 16), 12);
+        assert_eq!(dstorage_workers_for(Some(25), 16), 8);
         assert_eq!(dstorage_workers_for(Some(31), 24), 12);
-        assert_eq!(dstorage_workers_for(Some(32), 16), 12);
+        assert_eq!(dstorage_workers_for(Some(32), 16), 8);
+        assert_eq!(dstorage_workers_for(Some(32), 12), 8);
+        assert_eq!(dstorage_workers_for(Some(32), 8), 8);
         assert_eq!(dstorage_workers_for(Some(33), 32), 16);
         assert_eq!(dstorage_workers_for(Some(63), 32), 16);
         assert_eq!(dstorage_workers_for(Some(64), 32), 16);
