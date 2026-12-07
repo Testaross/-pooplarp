@@ -364,6 +364,7 @@ const STAGING: u64 = 32 << 20;
 /// Maximum smaller requests that may bypass a blocked minimum-virtual-time
 /// winner before `Lanes::start` pauses bypasses so in-flight staging drains.
 const MAX_HOL_BYPASS: usize = 4;
+const PENDING_KEEP_BYTES: usize = 256 << 10;
 
 #[derive(Clone, Copy)]
 struct BlockedWinner {
@@ -554,12 +555,17 @@ fn depth_now() -> (usize, usize) {
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
     #[cfg(windows)]
-    // SAFETY: pseudo-handle is valid for the current thread; keep decompression below title threads.
-    unsafe {
-        windows_sys::Win32::System::Threading::SetThreadPriority(
-            windows_sys::Win32::System::Threading::GetCurrentThread(),
-            windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
-        );
+    {
+        // Bogdy v1.2's worker-priority A/B, retaining the below-normal default.
+        // Never elevate streaming above normal on the shared Zen 3 cores.
+        use windows_sys::Win32::System::Threading::*;
+        let priority = match std::env::var("LARP_DSTORAGE_PRIORITY").ok().as_deref() {
+            Some("normal") => THREAD_PRIORITY_NORMAL,
+            Some("lowest") => THREAD_PRIORITY_LOWEST,
+            _ => THREAD_PRIORITY_BELOW_NORMAL,
+        };
+        // SAFETY: pseudo-handle is valid for the current thread.
+        unsafe { let _ = SetThreadPriority(GetCurrentThread(), priority); }
     }
     let mut lanes = scheduler.lock();
     loop {
@@ -731,7 +737,7 @@ impl Lanes {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
         let now = Stamp::now();
-        for command in std::mem::take(&mut lane.unsubmitted) {
+        for command in lane.unsubmitted.drain(..) {
             let seq = self.next_seq;
             self.next_seq += 1;
             match command {
@@ -741,6 +747,9 @@ impl Lanes {
                     lane.statuses.push_back((seq, status));
                 }
             }
+        }
+        if lane.unsubmitted.capacity() > PENDING_KEEP_BYTES / size_of::<Command>() {
+            lane.unsubmitted = Vec::new();
         }
         lane.flush();
         stats::depth(self.lanes.values().map(|l| l.reads.len()).sum());
@@ -1452,6 +1461,31 @@ mod queue_tests {
         assert!(!destination_in_flight(at, 32));
         release(a);
         release(b);
+    }
+
+    #[test]
+    fn submit_keeps_pending_capacity_and_order() {
+        let mut lanes = test_lanes(32 << 20);
+        lanes.lanes.insert(1, Lane::new(0, 8));
+        let lane = lanes.lanes.get_mut(&1).unwrap();
+        lane.unsubmitted.reserve_exact(8);
+        let ptr = lane.unsubmitted.as_ptr();
+        for batch in 0..3u64 {
+            let lane = lanes.lanes.get_mut(&1).unwrap();
+            for item in 0..4u64 {
+                let mut request = test_req(16, 0);
+                request.tag = batch * 4 + item;
+                lane.unsubmitted.push(Command::Read(request, None));
+            }
+            lanes.submit(1);
+            assert!(lanes.lanes[&1].unsubmitted.is_empty());
+            assert_eq!(lanes.lanes[&1].unsubmitted.as_ptr(), ptr);
+        }
+        assert_eq!(lanes.next_seq, 12);
+        assert!(lanes.lanes[&1].reads.iter().enumerate().all(|(i, (seq, req, _, _))| *seq == i as u64 && req.tag == i as u64));
+        lanes.lanes.get_mut(&1).unwrap().unsubmitted.reserve_exact(PENDING_KEEP_BYTES / size_of::<Command>() + 1);
+        lanes.submit(1);
+        assert_eq!(lanes.lanes[&1].unsubmitted.capacity(), 0);
     }
 
     #[test]

@@ -132,11 +132,16 @@ pub fn placed(windows: Windows, chunks: &[(usize, usize)]) {
     note_windows(windows);
     #[cfg(feature = "diagnostics")]
     TOLD[0].fetch_add(1, Relaxed);
-    let chunks: Vec<(usize, usize)> = chunks.iter().copied().filter(|&(title, size)| title != 0 && size != 0).collect();
+    // Borrow the caller's immutable slice when no filtering is necessary.
+    let chunks: std::borrow::Cow<'_, [(usize, usize)]> = if chunks.iter().all(|&(title, size)| title != 0 && size != 0) {
+        std::borrow::Cow::Borrowed(chunks)
+    } else {
+        std::borrow::Cow::Owned(chunks.iter().copied().filter(|&(title, size)| title != 0 && size != 0).collect())
+    };
     // In window A, where the title's memory is.
     let given = crate::mips::placed_pages(&chunks);
     crate::mips::placed_arena_textures(&chunks);
-    for &(title, size) in &chunks {
+    for &(title, size) in chunks.iter() {
         let start = windows.bound(title);
         let Some(end) = start.checked_add(size) else { continue };
         crate::finals::make(Class::Streamed, start, end, title, "a placement");

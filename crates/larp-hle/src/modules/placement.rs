@@ -495,6 +495,33 @@ fn said(mask: u64, host: Option<u64>, done: bool) {
     }
 }
 
+fn record_priority(raw: Option<&str>) -> Option<i32> {
+    match raw {
+        Some("0" | "off") => None,
+        Some("above") => Some(1),
+        _ => Some(0),
+    }
+}
+
+fn normalize_recording_priority(thread: *mut c_void) {
+    static PRIORITY: OnceLock<Option<i32>> = OnceLock::new();
+    let Some(level) = *PRIORITY.get_or_init(|| record_priority(std::env::var("LARP_RECORD_PRIORITY").ok().as_deref())) else { return };
+    let get = host!("kernel32.dll", "GetThreadPriority": extern "system" fn(*mut c_void) -> i32);
+    let set = host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32);
+    let current = get(thread);
+    if current != i32::MAX && current < level {
+        let _ = set(thread, level);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn recording_priority_is_conservative() {
+    assert_eq!(record_priority(None), Some(0));
+    assert_eq!(record_priority(Some("above")), Some(1));
+    assert_eq!(record_priority(Some("0")), None);
+}
+
 /// The title's placement of a thread: not passed on, or translated from the
 /// console's processors to the host's, by the mode (the module's text).
 pub extern "system" fn SetThreadGroupAffinity(
@@ -508,6 +535,11 @@ pub extern "system" fn SetThreadGroupAffinity(
     }
     // SAFETY: the title passes a `GROUP_AFFINITY`.
     let asked = unsafe { affinity.read_unaligned() };
+    // Bogdy identifies the title's recording threads by this exact mask.
+    // Default: restore below-normal workers to normal, not above normal.
+    if asked.group == 0 && asked.mask as u64 == (0b1_1111 << 8) && mode() != Mode::Free {
+        normalize_recording_priority(thread);
+    }
     let placed = if mode() == Mode::Title { placed(asked.mask as u64) } else { Placed::Dropped };
     match placed {
         Placed::AsItIs => set(thread, affinity, previous),

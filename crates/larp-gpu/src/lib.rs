@@ -20,6 +20,8 @@ pub mod framewaits;
 #[cfg(feature = "aftermath")]
 mod aftermath;
 mod allocators;
+#[cfg(all(windows, not(feature = "diagnostics")))]
+mod own_heap;
 mod askwhy;
 mod texheap;
 mod barriers;

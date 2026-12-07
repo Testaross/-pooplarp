@@ -103,6 +103,9 @@ fn lock(pooled: &Pooled) -> std::sync::MutexGuard<'_, State> {
 
 /// Allocators reset, with no list recorded from them, by kind.
 static FREE: Mutex<[Vec<Arc<Pooled>>; 2]> = Mutex::new([Vec::new(), Vec::new()]);
+// Only reset allocators with no leases enter FREE. Bound idle driver allocations,
+// not live command lists; never wait to enforce this cap.
+const FREE_CAP: [usize; 2] = [64, 16];
 
 /// Resets an allocator no lease and no thread holds and keeps it for reuse.
 /// (Nothing else can reach it: no thread takes it, no list is on it.)
@@ -114,7 +117,13 @@ fn free(pooled: Arc<Pooled>) {
     }
     COUNTS[RESET].fetch_add(1, Relaxed);
     let kind = pooled.kind;
-    FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].push(pooled);
+    let mut free = FREE.lock().unwrap_or_else(|e| e.into_inner());
+    if free[kind].len() < FREE_CAP[kind] {
+        free[kind].push(pooled);
+    } else {
+        drop(free);
+        drop(pooled);
+    }
 }
 
 /// A thread's allocators for the frame, by kind.
@@ -127,7 +136,7 @@ impl Taken {
     /// The frame moved on (or the thread ends): its allocators take no
     /// more lists, and those with no lease out are reset.
     fn let_go(&mut self) {
-        for pooled in self.by_kind.iter_mut().flat_map(std::mem::take) {
+        for pooled in self.by_kind.iter_mut().flat_map(|kind| kind.drain(..)) {
             let mut state = lock(&pooled);
             state.taken = false;
             if state.leases == 0 {

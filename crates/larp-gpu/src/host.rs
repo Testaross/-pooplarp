@@ -1190,17 +1190,33 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<Releas
 /// dropped synchronously before returning; `RETIRED_RELEASE` (release-only COM
 /// uploads/shadows) is handed to the bounded `larp-reaper` worker when enabled
 /// and within `REAPER_BYTE_BUDGET`, falling back to inline drop otherwise.
+fn drain_retired<T>(pending: &mut Vec<T>, ready: impl FnMut(&mut T) -> bool) -> Vec<T> {
+    // Keep enqueue order and allocation of in-flight entries; never drop
+    // under the lock or change the completion predicate.
+    let done = pending.extract_if(.., ready).collect();
+    if pending.is_empty() && pending.capacity() > 4096 {
+        *pending = Vec::new();
+    }
+    done
+}
+
+#[cfg(test)]
+#[test]
+fn retirement_drain_preserves_order_and_unfinished_entries() {
+    let mut pending = vec![(8, 0), (3, 1), (7, 2), (3, 3), (9, 4)];
+    assert_eq!(drain_retired(&mut pending, |e| e.0 <= 7), vec![(3, 1), (7, 2), (3, 3)]);
+    assert_eq!(pending, vec![(8, 0), (9, 4)]);
+    assert!(drain_retired(&mut pending, |e| e.0 <= 7).is_empty());
+    assert_eq!(drain_retired(&mut pending, |e| e.0 <= 9), vec![(8, 0), (9, 4)]);
+}
+
 fn bury(finished: u64) {
     let done: Vec<(u64, Retired)> = {
         let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
         if retired.is_empty() {
             Vec::new()
         } else {
-            let (done, keep) = std::mem::take(&mut *retired)
-                .into_iter()
-                .partition(|(at, _)| *at <= finished);
-            *retired = keep;
-            done
+            drain_retired(&mut *retired, |(at, _)| *at <= finished)
         }
     };
     drop(done);
@@ -1209,11 +1225,7 @@ fn bury(finished: u64) {
         if retired.is_empty() {
             return;
         }
-        let (done, keep) = std::mem::take(&mut *retired)
-            .into_iter()
-            .partition(|(at, ..)| *at <= finished);
-        *retired = keep;
-        done
+        drain_retired(&mut *retired, |(at, ..)| *at <= finished)
     };
     if release_done.is_empty() {
         return;
@@ -2404,6 +2416,8 @@ pub(crate) struct HostList {
     /// this list ends, copying the textures read through readback buffers
     /// that it wrote, made when it is first needed.
     behind: OnceLock<Option<ID3D12GraphicsCommandList>>,
+    // Bogdy v1.2: cache the immutable COM interface, not command state.
+    list1: OnceLock<Option<ID3D12GraphicsCommandList1>>,
     /// The leases of the allocators the list, its prelude and its list
     /// behind were last recorded from ([`LEASE_LIST`], [`LEASE_PRELUDE`],
     /// [`LEASE_BEHIND`]), held until that recording is done with: the list
@@ -6811,6 +6825,7 @@ impl Host {
                 texture_writes: std::sync::atomic::AtomicU64::new(0),
                 prelude,
                 behind: OnceLock::new(),
+                list1: OnceLock::new(),
                 leases: Mutex::new([lease, None, None]),
                 pipelines: Mutex::default(),
                 budget: OnceLock::new(),
@@ -11980,6 +11995,10 @@ impl HostList {
     /// The title's occlusion queries on the list (`crate::query`).
     pub(crate) fn queries(&self) -> &crate::query::OnList {
         &self.queries
+    }
+
+    pub(crate) fn list1(&self) -> Option<&ID3D12GraphicsCommandList1> {
+        self.list1.get_or_init(|| self.list.cast().ok()).as_ref()
     }
 
     /// The list's number since its last reset ([`HostList::id`]).

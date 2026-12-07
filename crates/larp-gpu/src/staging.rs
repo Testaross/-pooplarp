@@ -34,6 +34,8 @@ const ARENA: u64 = 16 << 20;
 /// An upload of more than this gets a buffer of its own.
 const ARENA_PIECE_MOST: u64 = 4 << 20;
 const IDLE_MS: u64 = 5_000;
+// Bound completed spare arenas at sweep; never release pending or GPU-owned ones.
+const IDLE_SPARES: usize = 4;
 
 /// Upload memory cut for one upload: the CPU writes the piece, and the
 /// copy of the submission that takes it reads it.
@@ -205,11 +207,20 @@ impl Staging {
     /// outside its lock.
     pub(crate) fn trim(&mut self, finished: u64, now: u64) -> Vec<ID3D12Resource> {
         let mut released = Vec::new();
+        let mut idle = self.arenas.iter().enumerate().filter(|(i, a)| {
+            Some(*i) != self.current && a.as_ref().is_some_and(|a| a.usage.reusable(finished))
+        }).count();
         for (i, slot) in self.arenas.iter_mut().enumerate() {
-            if Some(i) != self.current && slot.as_mut().is_some_and(|a| a.usage.expired(finished, now)) {
-                released.push(slot.take().unwrap().buffer);
+            if Some(i) == self.current { continue; }
+            if let Some(a) = slot.as_mut() {
+                if a.usage.reusable(finished) && (idle > IDLE_SPARES || a.usage.expired(finished, now)) {
+                    released.push(slot.take().unwrap().buffer);
+                    idle -= 1;
+                }
             }
         }
+        // Only trailing vacant indices disappear; live pieces keep their index.
+        while self.arenas.last().is_some_and(Option::is_none) { let _ = self.arenas.pop(); }
         released
     }
 }
