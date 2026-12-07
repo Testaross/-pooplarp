@@ -35,9 +35,25 @@ jobs:
             if (-not $dxc) { throw 'Windows SDK dxc.exe not found' }
             $dxc.DirectoryName >> $env:GITHUB_PATH
           }
-      - name: Test workspace
+      - name: Test workspace (hosted runner, no SM 6.6 GPU)
         shell: pwsh
-        run: cargo test --locked --workspace
+        run: |
+          # Only the seven tests proven to require unavailable SM 6.6 hardware
+          # are excluded here. They remain enabled in normal local cargo test.
+          Write-Host "::warning::Seven SM 6.6 device tests deferred to a compatible GPU; all other failures block the release build."
+          $testArgs = @('--locked', '--workspace', '--')
+          $hardwareTests = @(
+            'emit::buffer_tests::gpu::d16_data_of_integer_views_picked_from_the_heap_keeps_its_bits',
+            'emit::buffer_tests::gpu::normalized_buffer_formats_load_correctly_rounded_quotients',
+            'emit::buffer_tests::gpu::normalized_buffer_formats_load_their_ends_exactly',
+            'emit::buffer_tests::gpu::normalized_codes_truncate_back_to_themselves',
+            'emit::lower::perm::tests::gpu::indexed_read_empty_range_for_unavailable_base_vgpr_returns_zero',
+            'emit::lower::perm::tests::gpu::indexed_read_handles_non_power_of_two_ranges_and_oob',
+            'emit::lower::perm::tests::gpu::perm_b32_constant_and_dynamic_selectors_match_rdna2'
+          )
+          foreach ($test in $hardwareTests) { $testArgs += @('--skip', $test) }
+          cargo test @testArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Build release executable
         shell: pwsh
         run: cargo build --locked --release -p larp
