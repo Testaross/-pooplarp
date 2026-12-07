@@ -717,6 +717,40 @@ pub(crate) fn outside(from: usize, to: usize, mut skip: Vec<(usize, usize)>) -> 
     out
 }
 
+/// Subtract busy ranges from sorted, disjoint requests. Sort once, then
+/// advance over finished exclusions instead of cloning the full set per request.
+/// Inspired by upstream LARP PR #1787.
+fn outside_many(ranges: &[(usize, usize)], mut skip: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    skip.sort_unstable();
+    let mut first = 0;
+    let mut out = Vec::with_capacity(ranges.len());
+    for &(from, to) in ranges {
+        while first < skip.len() && skip[first].1 <= from {
+            first += 1;
+        }
+        let mut at = from;
+        for &(a, b) in &skip[first..] {
+            if b <= at {
+                continue;
+            }
+            if a >= to {
+                break;
+            }
+            if a > at {
+                out.push((at, a));
+            }
+            at = at.max(b);
+            if at >= to {
+                break;
+            }
+        }
+        if at < to {
+            out.push((at, to));
+        }
+    }
+    out
+}
+
 /// Snapshot memory kept for reuse (already touched, so no page faults).
 static POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 
@@ -2387,6 +2421,7 @@ impl Shadow {
         // just after the range's refresh (a part declared earlier has not
         // been refreshed since, and keeps the bytes taken then).
         let mut parts = vec![self.inside(address, len)];
+        let mut rest = Vec::new();
         for &(a, e) in pending.iter() {
             // (Most declared ranges lie elsewhere in the copy. A closed
             // range has no bytes in the snapshot.)
@@ -2394,8 +2429,8 @@ impl Shadow {
                 continue;
             }
             let (a, e) = self.inside(a, e - a);
-            let mut rest = Vec::with_capacity(parts.len() + 1);
-            for (from, to) in parts {
+            rest.clear();
+            for &(from, to) in &parts {
                 if e <= from || a >= to {
                     rest.push((from, to));
                     continue;
@@ -2407,7 +2442,10 @@ impl Shadow {
                     rest.push((e, to));
                 }
             }
-            parts = rest;
+            std::mem::swap(&mut parts, &mut rest);
+            if parts.is_empty() {
+                break;
+            }
         }
         pending.push(range);
         let taken: usize = parts.iter().map(|&(from, to)| to.saturating_sub(from)).sum();
@@ -3150,7 +3188,7 @@ impl Shadow {
             return (0, 0, 0);
         };
         let busy = self.busy(from, to);
-        let free: Vec<(usize, usize)> = ranges.iter().flat_map(|&(lo, hi)| outside(lo, hi, busy.clone())).collect();
+        let free = outside_many(&ranges, busy);
         let mut copied = 0;
         for &(lo, hi) in &free {
             // Final ranges there (`crate::finals`): taken once per
@@ -5331,5 +5369,34 @@ mod rtx_scan_tests {
             out
         }).collect();
         assert_eq!(actual, expected);
+    }
+}
+
+#[cfg(test)]
+mod rtx_range_tests {
+    use super::*;
+
+    #[test]
+    fn outside_many_matches_independent_subtractions() {
+        let mut seed = 0x2a9b_384du64;
+        let mut random = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 32) as usize
+        };
+        for _ in 0..4000 {
+            let mut requests = Vec::new();
+            let mut end = 0;
+            for _ in 0..(random() % 25) {
+                let start = end + random() % 17;
+                end = start + 1 + random() % 31;
+                requests.push((start, end));
+            }
+            let busy: Vec<_> = (0..(random() % 60)).map(|_| {
+                let a = random() % 600;
+                (a, a + 1 + random() % 80)
+            }).collect();
+            let expected: Vec<_> = requests.iter().flat_map(|&(a,b)| outside(a,b,busy.clone())).collect();
+            assert_eq!(outside_many(&requests,busy),expected);
+        }
     }
 }
