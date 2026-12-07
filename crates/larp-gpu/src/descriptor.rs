@@ -180,6 +180,51 @@ fn shader_slot<'a>(handle: u64) -> Option<(&'a Heap, u32)> {
     Some((heap, heap.index(handle)?))
 }
 
+/// Mirror contiguous slots with one heap lookup when the full range is
+/// in the same heap. Otherwise keep the original per-slot lookup behavior.
+/// Adapted from LARP #1799; fallback also covers a non-visible first slot.
+fn mirror_range(dst: u64, count: u32, step: u64, by: host::By) {
+    let each = || {
+        for i in 0..u64::from(count) {
+            mirror(dst + i * step, by);
+        }
+    };
+    if count <= 1 {
+        each();
+        return;
+    }
+    let Some((heap, first)) = shader_slot(dst) else {
+        each();
+        return;
+    };
+    if step == 0 || Some(step) != increment(heap.desc.kind).map(u64::from)
+        || u64::from(first) + u64::from(count) > u64::from(heap.desc.count)
+    {
+        each();
+        return;
+    }
+    if let Some(host) = heap.host.get() {
+        if let Some(host) = host {
+            for i in 0..count {
+                host.mirror_by(first + i, dst + u64::from(i) * step, by);
+            }
+        }
+        return;
+    }
+    let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
+    match heap.host.get() {
+        None => pending.extend(first..first + count),
+        Some(host) => {
+            drop(pending);
+            if let Some(host) = host {
+                for i in 0..count {
+                    host.mirror_by(first + i, dst + u64::from(i) * step, by);
+                }
+            }
+        }
+    }
+}
+
 /// Makes the host descriptor for what the title wrote at `handle`, if it
 /// is in a shader-visible heap.
 fn mirror(handle: u64, by: host::By) {
@@ -522,7 +567,7 @@ struct Views {
     shapes: usize,
 }
 
-static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
+static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     list: Vec::new(),
     index: std::collections::BTreeMap::new(),
     by_resource: std::collections::BTreeMap::new(),
@@ -659,7 +704,7 @@ fn shape_number(shape: Shape) -> Option<u32> {
         Err(_) => {
             #[cfg(feature = "diagnostics")]
             had(2);
-            VIEWS.lock().unwrap_or_else(|e| e.into_inner()).shape(shape, h)?
+            VIEWS.write().unwrap_or_else(|e| e.into_inner()).shape(shape, h)?
         }
     };
     SHAPE_NUMBERS.with_borrow_mut(|kept| {
@@ -933,7 +978,15 @@ fn words_for(view: View) -> [u32; 2] {
         }
         _ => {}
     }
-    VIEWS.lock().unwrap_or_else(|e| e.into_inner()).entry(view)
+    // Cache hits do not change generation, resource indexes or eviction order.
+    // On a miss, entry() rechecks under the exclusive lock.
+    {
+        let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(&i) = views.index.get(&view) {
+            return [i, views.list[i as usize].1];
+        }
+    }
+    VIEWS.write().unwrap_or_else(|e| e.into_inner()).entry(view)
 }
 
 /// For the memory line: the distinct views kept ([`Views`]), those of them
@@ -947,7 +1000,7 @@ fn words_for(view: View) -> [u32; 2] {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn views_kept() -> [u64; 8] {
     use std::sync::atomic::Ordering::Relaxed;
-    let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
     let each = size_of::<(View, u32)>() as u64;
     let shape = size_of::<Shape>() as u64;
     let (mut constants, mut placed) = (0, 0);
@@ -1395,7 +1448,7 @@ pub(crate) fn forget(resource: usize) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&resource);
-    let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut views = VIEWS.write().unwrap_or_else(|e| e.into_inner());
     let Some(entries) = views.by_resource.remove(&resource) else {
         return;
     };
@@ -1431,7 +1484,7 @@ pub(crate) fn forget(resource: usize) {
 fn view_at(i: u32, generation: u32) -> Option<View> {
     match generation >> KIND_SHIFT {
         0 => {
-            let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+            let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
             let (view, current) = views.list.get(i as usize)?;
             (*current == generation).then(|| view.clone())
         }
@@ -1716,9 +1769,7 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
             // SAFETY: both ranges are descriptor slots the title owns.
             unsafe { std::ptr::copy((src + at) as *const u8, (dst + at) as *mut u8, step as usize) };
         }
-        for i in 0..u64::from(count) {
-            mirror(dst + i * step, host::By::Write);
-        }
+        mirror_range(dst, count, step, host::By::Write);
         // The only writes into the title's persistent tables.
         if kind == VIEWS_KIND {
             crate::tablefill::written(dst, len);
@@ -1942,5 +1993,27 @@ mod tests {
         assert_eq!(norm_uav[10], uav[10]);
         assert_eq!(norm_uav[11], uav[11]);
         assert_eq!(&norm_uav[12..], &[0; 4]);
+    }
+}
+
+#[cfg(test)]
+mod rtx_descriptor_tests {
+    use super::*;
+
+    #[test]
+    fn cached_view_generation_survives_parallel_reads() {
+        let view = View::Sampler([0x1234_5678; 13]);
+        let words = words_for(view.clone());
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                let view = view.clone();
+                let _ = scope.spawn(move || {
+                    for _ in 0..1000 {
+                        assert_eq!(words_for(view.clone()), words);
+                        assert!(view_at(words[0], words[1]) == Some(view.clone()));
+                    }
+                });
+            }
+        });
     }
 }

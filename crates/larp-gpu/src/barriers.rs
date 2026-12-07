@@ -1024,6 +1024,18 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         self::read(count, groups, read);
         read.widen();
         read.host_access();
+        // From #1834: deduplicate identical global barriers within this call.
+        // Do not collapse different access scopes or narrow texture transitions
+        // without Windows/NVIDIA GPU validation.
+        let mut unique = 0;
+        for i in 0..read.kept.len() {
+            let barrier = read.kept[i];
+            if !read.kept[..unique].contains(&barrier) {
+                read.kept[unique] = barrier;
+                unique += 1;
+            }
+        }
+        read.kept.truncate(unique);
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             let recorded = if read.kept.is_empty() && read.textures.is_empty() {
