@@ -1,0 +1,40 @@
+name: Overdrive CUDA probe
+on:
+  push:
+    branches: [overdrive/cuda-p0]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Fetch official NVIDIA CUDA SDK headers
+        shell: pwsh
+        run: |
+          python -m pip install --disable-pip-version-check --target "$env:RUNNER_TEMP\cuda-headers" nvidia-cuda-runtime-cu12==12.8.90
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $header = Get-ChildItem "$env:RUNNER_TEMP\cuda-headers" -Recurse -Filter cuda.h | Select-Object -First 1
+          if (!$header) { throw "Official CUDA header not found" }
+          "CUDA_INCLUDE=$($header.DirectoryName)" | Out-File -FilePath $env:GITHUB_ENV -Append
+      - name: Build standalone CUDA/D3D12 probe
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vs) { throw "MSVC not found" }
+          $vcvars = Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
+          $cmd = 'call "' + $vcvars + '" && cl /nologo /std:c++17 /EHsc /O2 /W4 /I"' + $env:CUDA_INCLUDE + '" experiments\overdrive\cuda_probe.cpp /Fe:overdrive-cuda-probe.exe /link d3d12.lib dxgi.lib'
+          cmd.exe /d /c $cmd
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Upload probe (GPU execution requires local NVIDIA hardware)
+        uses: actions/upload-artifact@v4
+        with:
+          name: overdrive-cuda-probe
+          path: overdrive-cuda-probe.exe
+          if-no-files-found: error
