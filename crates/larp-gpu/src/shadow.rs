@@ -840,7 +840,7 @@ type Job = Box<dyn FnOnce() + Send>;
 /// Threads kept for [`wide`]: what they are to do, a batch to each call
 /// of it, and the word that there is something.
 struct Workers {
-    jobs: Mutex<Vec<WideBatch>>,
+    jobs: Mutex<std::collections::VecDeque<WideBatch>>,
     more: std::sync::Condvar,
 }
 
@@ -849,6 +849,58 @@ struct Workers {
 struct WideBatch {
     id: u64,
     jobs: std::collections::VecDeque<Job>,
+    completion: Arc<WideCompletion>,
+}
+
+/// Each job publishes its writes through one AcqRel completion chain.
+/// The last job alone takes the wait gate to prevent a lost wakeup.
+struct WideCompletion {
+    remaining: std::sync::atomic::AtomicUsize,
+    gate: Mutex<()>,
+    done: std::sync::Condvar,
+}
+
+impl WideCompletion {
+    fn new(count: usize) -> Self {
+        Self {
+            remaining: std::sync::atomic::AtomicUsize::new(count),
+            gate: Mutex::new(()),
+            done: std::sync::Condvar::new(),
+        }
+    }
+
+    fn remaining(&self) -> usize {
+        self.remaining.load(Ordering::Acquire)
+    }
+
+    fn finish(&self) {
+        if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let _gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+            self.done.notify_one();
+        }
+    }
+
+    fn wait(&self) {
+        if self.remaining() != 0 {
+            let mut gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+            while self.remaining() != 0 {
+                gate = self.done.wait(gate).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+    }
+}
+
+/// Keep the original allocation instead of wrapping the job in another box.
+struct WideJob {
+    job: Job,
+    completion: Arc<WideCompletion>,
+}
+
+impl WideJob {
+    fn run(self) {
+        (self.job)();
+        self.completion.finish();
+    }
 }
 
 thread_local! {
@@ -876,22 +928,31 @@ pub(crate) fn wide_stats() -> [u64; 7] {
 }
 
 /// The next job: the first batch's; empty batches are let go.
-fn next_job(batches: &mut Vec<WideBatch>) -> Option<Job> {
-    let pick = batches.iter().position(|b| !b.jobs.is_empty())?;
-    let job = batches[pick].jobs.pop_front();
-    batches.retain(|b| !b.jobs.is_empty());
-    job
+fn next_job(batches: &mut std::collections::VecDeque<WideBatch>) -> Option<WideJob> {
+    let batch = batches.front_mut()?;
+    // The queue contains only nonempty batches.
+    let job = batch.jobs.pop_front().expect("nonempty wide batch");
+    let completion = Arc::clone(&batch.completion);
+    if batch.jobs.is_empty() {
+        let _ = batches.pop_front();
+    }
+    Some(WideJob { job, completion })
+}
+
+fn wide_threads() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6))
 }
 
 fn workers() -> &'static Workers {
     static WORKERS: std::sync::OnceLock<Workers> = std::sync::OnceLock::new();
     static STARTED: std::sync::Once = std::sync::Once::new();
     let workers = WORKERS.get_or_init(|| Workers {
-        jobs: Mutex::new(Vec::new()),
+        jobs: Mutex::new(std::collections::VecDeque::new()),
         more: std::sync::Condvar::new(),
     });
     STARTED.call_once(|| {
-        let n = std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6);
+        let n = wide_threads();
         for i in 0..n {
             let _ = std::thread::Builder::new().name(format!("larp-wide-{i}")).spawn(move || {
                 crate::host::frame_thread();
@@ -908,7 +969,7 @@ fn workers() -> &'static Workers {
                         }
                     };
                     let _zone = larp_tracy::zone!("refresh job");
-                    job();
+                    job.run();
                 }
             });
         }
@@ -931,31 +992,32 @@ fn wide(jobs: Vec<Job>) {
     let behind = WIDE_BEHIND.with(|b| b.get());
     let started = std::time::Instant::now();
     let workers = workers();
-    let left = Arc::new((Mutex::new(jobs.len()), std::sync::Condvar::new()));
+    let left = Arc::new(WideCompletion::new(jobs.len()));
+    // Build the batch outside the queue lock.
+    let wake = jobs.len() - 1;
+    let batch = WideBatch {
+        id,
+        jobs: jobs.into(),
+        completion: Arc::clone(&left),
+    };
     {
         let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
-        let jobs = jobs
-            .into_iter()
-            .map(|job| {
-                let left = left.clone();
-                Box::new(move || {
-                    job();
-                    let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-                    *n -= 1;
-                    if *n == 0 {
-                        left.1.notify_all();
-                    }
-                }) as Job
-            })
-            .collect();
-        queue.push(WideBatch { id, jobs });
+        queue.push_back(batch);
     }
-    workers.more.notify_all();
-    loop {
+    // The submitting thread also executes jobs. Small batches need fewer wakes.
+    if wake >= wide_threads() {
+        workers.more.notify_all();
+    } else {
+        for _ in 0..wake {
+            workers.more.notify_one();
+        }
+    }
+    // Return when our own batch is finished instead of draining later batches.
+    while left.remaining() != 0 {
         let job = {
             let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
             // Whatever is at the head of the line.
-            let foreign = queue.iter().position(|b| !b.jobs.is_empty()).is_some_and(|i| queue[i].id != id);
+            let foreign = queue.front().is_some_and(|b| b.id != id);
             let job = next_job(&mut queue);
             if foreign && job.is_some() {
                 WIDE_POOL[6].fetch_add(1, Ordering::Relaxed);
@@ -965,18 +1027,14 @@ fn wide(jobs: Vec<Job>) {
         match job {
             Some(job) => {
                 let _zone = larp_tracy::zone!("refresh job");
-                job()
+                job.run()
             }
             None => break,
         }
     }
     let ran = started.elapsed();
-    let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-    let _noted = crate::stall::doing(crate::stall::Doing::WideWait, *n as u64);
-    while *n > 0 {
-        n = left.1.wait(n).unwrap_or_else(|e| e.into_inner());
-    }
-    drop(n);
+    let _noted = crate::stall::doing(crate::stall::Doing::WideWait, left.remaining() as u64);
+    left.wait();
     let at = if behind { 3 } else { 0 };
     WIDE_POOL[at].fetch_add(1, Ordering::Relaxed);
     WIDE_POOL[at + 1].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -5205,5 +5263,36 @@ mod grid_start_tests {
     #[test]
     fn no_element_no_grid() {
         assert_eq!(grid_start(100, 0, LEAD), None);
+    }
+}
+
+#[cfg(test)]
+mod rtx_worker_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn concurrent_batches_complete_once() {
+        std::thread::scope(|scope| {
+            for producer in 0..8 {
+                let _ = scope.spawn(move || {
+                    for round in 0..300 {
+                        let count = (producer * 23 + round * 17) % 65;
+                        let writes = Arc::new((0..count).map(|_| AtomicUsize::new(0)).collect::<Vec<_>>());
+                        let jobs: Vec<Job> = (0..count).map(|i| {
+                            let writes = Arc::clone(&writes);
+                            Box::new(move || {
+                                if (round + i) % 7 == 0 { std::thread::yield_now(); }
+                                let _ = writes[i].fetch_add(1, Ordering::Relaxed);
+                            }) as Job
+                        }).collect();
+                        wide(jobs);
+                        for write in writes.iter() {
+                            assert_eq!(write.load(Ordering::Relaxed), 1);
+                        }
+                    }
+                });
+            }
+        });
     }
 }
