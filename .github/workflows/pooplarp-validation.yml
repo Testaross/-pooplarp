@@ -1,0 +1,51 @@
+name: PoopLARP Windows validation
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pooplarp-validation-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Select stable Rust and Windows SDK DXC
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          rustup toolchain install stable --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "RUSTUP_TOOLCHAIN=stable" >> $env:GITHUB_ENV
+          if (-not (Get-Command dxc.exe -ErrorAction SilentlyContinue)) {
+            $sdk = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
+            $dxc = Get-ChildItem $sdk -Recurse -Filter dxc.exe -ErrorAction SilentlyContinue |
+              Where-Object { $_.Directory.Name -eq 'x64' } |
+              Sort-Object FullName -Descending | Select-Object -First 1
+            if (-not $dxc) { throw 'Windows SDK dxc.exe not found' }
+            $dxc.DirectoryName >> $env:GITHUB_PATH
+          }
+      - name: Test workspace
+        shell: pwsh
+        run: cargo test --locked --workspace
+      - name: Build release executable
+        shell: pwsh
+        run: cargo build --locked --release -p larp
+      - name: Upload build and replacement shaders
+        uses: actions/upload-artifact@v4
+        with:
+          name: pooplarp-windows-${{ github.sha }}
+          if-no-files-found: error
+          path: |
+            target/release/larp.exe
+            target/shader-replace/
