@@ -82,7 +82,16 @@ pub(crate) fn value(this: This) -> u64 {
 extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c_void) -> HRESULT {
     let _zone = larp_tracy::zone!("fence: SetEventOnCompletion");
     let fence = fence(this);
+    // Fast path from upstream #1803. Keep the serialized signal path so
+    // simultaneous signals (including fence rewinds) retain existing ordering.
+    if fence.value.load(Ordering::Acquire) >= value {
+        if !event.is_null() {
+            set_event(event as usize);
+        }
+        return S_OK;
+    }
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
+    // Recheck under the lock; a signal may have arrived during acquisition.
     if fence.value.load(Ordering::Acquire) >= value {
         if !event.is_null() {
             set_event(event as usize);
@@ -157,3 +166,26 @@ static FUNCTIONS: Table<24> = {
     f[12] = gpu_address as *const (); // 0x60
     Table(f)
 };
+
+#[cfg(test)]
+mod rtx_fence_tests {
+    use super::*;
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
+
+    #[test]
+    fn reached_and_pending_events_both_signal() {
+        let mut out = std::ptr::null();
+        assert_eq!(create(std::ptr::null(), 7, 0, &FENCE_IIDS[0], &mut out), S_OK);
+        let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        assert!(!event.is_null());
+        assert_eq!(set_event_on_completion(out, 7, event), S_OK);
+        assert_eq!(unsafe { WaitForSingleObject(event, 1000) }, WAIT_OBJECT_0);
+        unsafe { ResetEvent(event) };
+        assert_eq!(set_event_on_completion(out, 8, event), S_OK);
+        set(out, 8);
+        assert_eq!(unsafe { WaitForSingleObject(event, 1000) }, WAIT_OBJECT_0);
+        unsafe { CloseHandle(event) };
+        release(out);
+    }
+}
