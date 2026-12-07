@@ -12,6 +12,7 @@
 //! no function's.
 
 use std::cell::RefCell;
+use std::sync::Mutex;
 
 use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
 use windows_sys::Win32::System::Memory::{
@@ -22,8 +23,7 @@ use windows_sys::Win32::System::Threading::GetCurrentProcess;
 use crate::detour::{DetourError, call_site};
 
 /// A site: the function its call named, and what runs after it (with the
-/// call's rcx and the site's cookie). Immutable and kept alive for the
-/// process once published into a stub; avoids two global locks per call.
+/// call's rcx and the site's cookie).
 #[derive(Clone, Copy)]
 struct Site {
     callee: usize,
@@ -31,21 +31,21 @@ struct Site {
     cookie: usize,
 }
 
+static SITES: Mutex<Vec<Site>> = Mutex::new(Vec::new());
+
 thread_local! {
     /// The calls under way on this thread: site, return address, rcx.
-    static UNDER_WAY: RefCell<Vec<(*const Site, usize, usize)>> = const { RefCell::new(Vec::new()) };
+    static UNDER_WAY: RefCell<Vec<(usize, usize, usize)>> = const { RefCell::new(Vec::new()) };
 }
 
-extern "C" fn enter(site: *const Site, back: usize, first: usize) -> usize {
+extern "C" fn enter(site: usize, back: usize, first: usize) -> usize {
     UNDER_WAY.with_borrow_mut(|calls| calls.push((site, back, first)));
-    // SAFETY: published stubs carry an immutable process-lifetime site.
-    unsafe { (*site).callee }
+    SITES.lock().unwrap_or_else(|e| e.into_inner())[site].callee
 }
 
 extern "C" fn leave() -> usize {
     let (site, back, first) = UNDER_WAY.with_borrow_mut(|calls| calls.pop()).expect("a call that was entered");
-    // SAFETY: enter stored a live immutable site; leave consumes that entry.
-    let site = unsafe { *site };
+    let site = SITES.lock().unwrap_or_else(|e| e.into_inner())[site];
     (site.after)(first, site.cookie);
     back
 }
@@ -112,11 +112,12 @@ larp_after_thunk:
 pub unsafe fn call_after(target: usize, old: &[u8; 5], after: fn(usize, usize), cookie: usize) -> Result<(), DetourError> {
     const STUB: usize = 24;
     let callee = (target + 5).wrapping_add_signed(i32::from_le_bytes([old[1], old[2], old[3], old[4]]) as isize);
-    // Keep the site even if call_site fails: a stub must never refer to
-    // freed memory, including an error after partial publication.
-    // Installation is startup-only, as in the original implementation.
-    let site = Box::leak(Box::new(Site { callee, after, cookie })) as *mut Site as usize;
-    // `mov r11, site pointer; mov rax, thunk; jmp rax`, in a page of its own.
+    let site = {
+        let mut sites = SITES.lock().unwrap_or_else(|e| e.into_inner());
+        sites.push(Site { callee, after, cookie });
+        sites.len() - 1
+    };
+    // `mov r11, site; mov rax, thunk; jmp rax`, in a page of its own.
     let mut code = [0xCCu8; STUB];
     code[..2].copy_from_slice(&[0x49, 0xBB]);
     code[2..10].copy_from_slice(&(site as u64).to_le_bytes());
@@ -135,35 +136,5 @@ pub unsafe fn call_after(target: usize, old: &[u8; 5], after: fn(usize, usize), 
         VirtualProtect(stub as *const _, STUB, PAGE_EXECUTE_READ, &mut was);
         FlushInstructionCache(GetCurrentProcess(), stub as *const _, STUB);
         call_site(target, old, stub)
-    }
-}
-
-#[cfg(test)]
-mod rtx_after_tests {
-    use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    #[test]
-    fn nested_calls_on_multiple_threads_keep_sites_and_return_addresses() {
-        static TOTAL: AtomicUsize = AtomicUsize::new(0);
-        fn record(first: usize, cookie: usize) {
-            let _ = TOTAL.fetch_add(first + cookie, Ordering::Relaxed);
-        }
-        TOTAL.store(0, Ordering::Relaxed);
-        let outer = Site { callee: 0x1234, after: record, cookie: 10 };
-        let inner = Site { callee: 0x5678, after: record, cookie: 20 };
-        std::thread::scope(|scope| {
-            for _ in 0..8 {
-                let _ = scope.spawn(|| {
-                    for _ in 0..4000 {
-                        assert_eq!(enter(&outer, 0x1111, 1), 0x1234);
-                        assert_eq!(enter(&inner, 0x2222, 2), 0x5678);
-                        assert_eq!(leave(), 0x2222);
-                        assert_eq!(leave(), 0x1111);
-                    }
-                });
-            }
-        });
-        assert_eq!(TOTAL.load(Ordering::Relaxed), 8 * 4000 * 33);
     }
 }

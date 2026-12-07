@@ -293,42 +293,6 @@ const IDLE_MOST: (usize, u64) = (1024, 256 << 20);
 /// recording. At most [`IDLE_MOST`]'s count of them.
 static SPARE_STATES: std::sync::Mutex<Vec<crate::draw::State>> = std::sync::Mutex::new(Vec::new());
 
-/// Keep the normal list reuse policy, but reduce retained *CPU draw state*
-/// capacity if Windows is running short of physical RAM. These states have
-/// already been cleared; no in-flight host list or GPU resource is evicted.
-fn spare_state_limit_for(available: Option<u64>) -> usize {
-    match available {
-        Some(bytes) if bytes < (2 << 30) => 128,
-        Some(bytes) if bytes < (4 << 30) => 256,
-        _ => IDLE_MOST.0,
-    }
-}
-
-fn spare_state_limit() -> usize {
-    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    static LIMIT: AtomicUsize = AtomicUsize::new(IDLE_MOST.0);
-    let now = crate::host::now_us();
-    let next = NEXT.load(Ordering::Relaxed);
-    if now >= next && NEXT.compare_exchange(next, now.saturating_add(2_000_000), Ordering::Relaxed, Ordering::Relaxed).is_ok() {
-        let available = crate::host::available_physical_ram();
-        let limit = spare_state_limit_for(available);
-        let previous = LIMIT.swap(limit, Ordering::Relaxed);
-        // Drop the oldest already-cleared states outside the lock.
-        let retired: Vec<_> = {
-            let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
-            let excess = spare.len().saturating_sub(limit);
-            spare.drain(..excess).collect()
-        };
-        if previous != limit || !retired.is_empty() {
-            tracing::info!(available_mib = available.unwrap_or_default() >> 20,
-                limit, retired = retired.len(), "draw state pool: physical RAM pressure policy");
-        }
-        drop(retired);
-    }
-    LIMIT.load(Ordering::Relaxed)
-}
-
 /// A cleared draw state ([`SPARE_STATES`]), or a new one.
 fn spare_state() -> crate::draw::State {
     SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner()).pop().unwrap_or_default()
@@ -368,7 +332,6 @@ fn spare_list() -> Option<crate::host::HostList> {
 /// (their allocators with them) and kept for [`fresh_list`] and
 /// [`spare_list`].
 pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
-    let state_limit = spare_state_limit();
     if crate::perf_flags::opt_list_reuse() {
         let mut states = Vec::with_capacity(lists.len());
         let mut to_idle = Vec::with_capacity(lists.len());
@@ -398,7 +361,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         if !states.is_empty() {
             let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
             for state in states {
-                if spare.len() < state_limit {
+                if spare.len() < IDLE_MOST.0 {
                     spare.push(state);
                 } else {
                     break;
@@ -425,7 +388,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         if let Some(mut state) = _state {
             state.clear();
             let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
-            if spare.len() < state_limit {
+            if spare.len() < IDLE_MOST.0 {
                 spare.push(state);
             }
         }
@@ -2819,17 +2782,3 @@ static NEWER_LIST_FUNCTIONS: Table<160> = Table(list_table(true));
 
 #[cfg(test)]
 mod wait_tests;
-
-#[cfg(test)]
-mod rtx_ram_pool_tests {
-    use super::*;
-    #[test]
-    fn spare_state_pressure_limits_keep_active_list_policy_unchanged() {
-        assert_eq!(spare_state_limit_for(None), IDLE_MOST.0);
-        assert_eq!(spare_state_limit_for(Some(8 << 30)), IDLE_MOST.0);
-        assert_eq!(spare_state_limit_for(Some(4 << 30)), IDLE_MOST.0);
-        assert_eq!(spare_state_limit_for(Some((4 << 30) - 1)), 256);
-        assert_eq!(spare_state_limit_for(Some(2 << 30)), 256);
-        assert_eq!(spare_state_limit_for(Some((2 << 30) - 1)), 128);
-    }
-}
