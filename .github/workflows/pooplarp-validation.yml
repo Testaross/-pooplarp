@@ -2,7 +2,7 @@ name: PoopLARP Windows validation
 
 on:
   push:
-    branches: [main]
+    branches: [main, cpu-original-0af7d48]
   workflow_dispatch:
 
 permissions:
