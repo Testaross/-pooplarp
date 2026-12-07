@@ -5136,21 +5136,15 @@ impl State {
             // The entries named by their bytes' place that the stage reads
             // and whose word its program takes as a slot alone
             // (`slot_views`): each with the class the layout names it as.
-            // No byte-place substitution can be required when the shader
-            // never consumes a slot word alone. Preserve the full filter
-            // for all other stages, including dynamically selected entries.
-            let viewed: Vec<(u32, ResourceType)> = if !table_plan.every_slot && table_plan.slot_bits.is_empty() {
-                Vec::new()
-            } else {
-                built.bytes
+            let viewed: Vec<(u32, ResourceType)> = built
+                .bytes
                 .iter()
                 .filter(|&&k| {
                     let slot = table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
                     (table_plan.every_slot || slot) && reads.has(u32::from(k))
                 })
                 .filter_map(|&k| Some((u32::from(k), entry_kind(*built.entries.get(usize::from(*built.at.get(k as usize)?).checked_sub(1)?)?))))
-                .collect()
-            };
+                .collect();
             if twins.is_empty() && viewed.is_empty() && reach as usize <= len {
                 starts.push(Placed { slot, source: Source::Table(at), len, chunk: built.chunk, offset: built.offset });
             } else {
@@ -5330,15 +5324,6 @@ impl State {
             && built.live == self.live.serial()
             && built.heap == heap_key
             && built.writes == writes;
-        // The standing list has no work owed and all generations still match.
-        // Avoid heap-range calculations and per-entry setup in this hot path.
-        // The existing slow path performs exactly these bookkeeping actions.
-        if stands && built.counts == now && built.owed == 0 {
-            built.found.clear();
-            tablefill::add(N::Found, 1);
-            tablefill::add(N::Skipped, 1);
-            return Some(());
-        }
         // The entries with a record: those in the heap ([`entries_in`]).
         let in_heap = entries_in(heap, table);
         let title = |k: u32| (k < in_heap).then_some(first + k);

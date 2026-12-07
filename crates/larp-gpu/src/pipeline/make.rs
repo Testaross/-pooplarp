@@ -332,10 +332,6 @@ const LOW_COMMIT_HEADROOM_BYTES: u64 = 8 << 30;
 /// Stop retaining additional previously-drawn graphics pipelines once Windows
 /// commit headroom drops below 4 GiB so 16-32 GiB PCs cannot OOM.
 const DRAWN_LOW_COMMIT_HEADROOM_BYTES: u64 = 4 << 30;
-/// A large pagefile can hide physical RAM pressure from the commit guard.
-/// Stop prewarming additional historical graphics PSOs before paging starts.
-const DRAWN_LOW_PHYSICAL_RAM_BYTES: u64 = 4 << 30;
-static DRAWN_RAM_LOW: AtomicBool = AtomicBool::new(false);
 const DRAWN_COMMIT_CHECK_STRIDE: u64 = 64;
 const COMMIT_SAMPLE_INTERVAL: Duration = Duration::from_secs(30);
 
@@ -362,24 +358,7 @@ fn drawn_commit_headroom_low(headroom_bytes: u64) -> bool {
     headroom_bytes < DRAWN_LOW_COMMIT_HEADROOM_BYTES
 }
 
-fn drawn_ram_low(available: Option<u64>) -> bool {
-    available.is_some_and(|bytes| bytes < DRAWN_LOW_PHYSICAL_RAM_BYTES)
-}
-
 fn refresh_drawn_commit_guard() {
-    // Sticky for this run, like the commit guard. Only historical prewarm
-    // retention is paused by physical pressure; quad variants, live draws
-    // and disk blobs retain their existing behavior.
-    if !DRAWN_RAM_LOW.load(Ordering::Relaxed) {
-        let available = crate::host::available_physical_ram();
-        if drawn_ram_low(available) && !DRAWN_RAM_LOW.swap(true, Ordering::Relaxed) {
-            tracing::warn!(
-                available_mib = available.unwrap_or_default() >> 20,
-                floor_mib = DRAWN_LOW_PHYSICAL_RAM_BYTES >> 20,
-                "pipelines: physical RAM below floor; pausing historical graphics PSO prewarm retention"
-            );
-        }
-    }
     if DRAWN_COMMIT_LOW.load(Ordering::Relaxed) {
         return;
     }
@@ -423,13 +402,7 @@ fn keeps_quad_variant(is_quad_variant: bool, commit_low: bool) -> bool {
 }
 
 fn keep_drawn_pipeline(key: &str) -> bool {
-    keep_drawn_pipelines_enabled()
-        && !DRAWN_COMMIT_LOW.load(Ordering::Relaxed)
-        && !DRAWN_RAM_LOW.load(Ordering::Relaxed)
-        && drawn_before(key)
-        // drawn_before initializes the cache and samples memory on first use.
-        && !DRAWN_COMMIT_LOW.load(Ordering::Relaxed)
-        && !DRAWN_RAM_LOW.load(Ordering::Relaxed)
+    keep_drawn_pipelines_enabled() && !DRAWN_COMMIT_LOW.load(Ordering::Relaxed) && drawn_before(key)
 }
 
 /// Sets the startup policy before any host pipelines are created.
@@ -1325,9 +1298,6 @@ fn progress() {
                 && last_commit_sample.elapsed() >= COMMIT_SAMPLE_INTERVAL
             {
                 last_commit_sample = Instant::now();
-                if keep_drawn_pipelines_enabled() {
-                    refresh_drawn_commit_guard();
-                }
                 if let Some(commit) = SystemCommit::sample() {
                     if keep_graphics_pipelines() {
                         let low = commit.headroom() < LOW_COMMIT_HEADROOM_BYTES;
@@ -1335,6 +1305,9 @@ fn progress() {
                             commit.report(LOW_COMMIT_HEADROOM_BYTES, "running");
                         }
                         commit_warning_active = low;
+                    }
+                    if keep_drawn_pipelines_enabled() && drawn_commit_headroom_low(commit.headroom()) {
+                        refresh_drawn_commit_guard();
                     }
                 }
             }
@@ -2124,10 +2097,6 @@ mod tests {
         assert!(drawn_commit_headroom_low(DRAWN_LOW_COMMIT_HEADROOM_BYTES - 1));
         assert!(!drawn_commit_headroom_low(DRAWN_LOW_COMMIT_HEADROOM_BYTES));
         assert!(!drawn_commit_headroom_low(16 << 30));
-        assert!(!drawn_ram_low(None));
-        assert!(drawn_ram_low(Some(DRAWN_LOW_PHYSICAL_RAM_BYTES - 1)));
-        assert!(!drawn_ram_low(Some(DRAWN_LOW_PHYSICAL_RAM_BYTES)));
-        assert!(!drawn_ram_low(Some(16 << 30)));
     }
 
     #[test]

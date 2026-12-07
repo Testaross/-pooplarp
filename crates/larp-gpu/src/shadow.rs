@@ -717,40 +717,6 @@ pub(crate) fn outside(from: usize, to: usize, mut skip: Vec<(usize, usize)>) -> 
     out
 }
 
-/// Subtract busy ranges from sorted, disjoint requests. Sort once, then
-/// advance over finished exclusions instead of cloning the full set per request.
-/// Inspired by upstream LARP PR #1787.
-fn outside_many(ranges: &[(usize, usize)], mut skip: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
-    skip.sort_unstable();
-    let mut first = 0;
-    let mut out = Vec::with_capacity(ranges.len());
-    for &(from, to) in ranges {
-        while first < skip.len() && skip[first].1 <= from {
-            first += 1;
-        }
-        let mut at = from;
-        for &(a, b) in &skip[first..] {
-            if b <= at {
-                continue;
-            }
-            if a >= to {
-                break;
-            }
-            if a > at {
-                out.push((at, a));
-            }
-            at = at.max(b);
-            if at >= to {
-                break;
-            }
-        }
-        if at < to {
-            out.push((at, to));
-        }
-    }
-    out
-}
-
 /// Snapshot memory kept for reuse (already touched, so no page faults).
 static POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 
@@ -874,7 +840,7 @@ type Job = Box<dyn FnOnce() + Send>;
 /// Threads kept for [`wide`]: what they are to do, a batch to each call
 /// of it, and the word that there is something.
 struct Workers {
-    jobs: Mutex<std::collections::VecDeque<WideBatch>>,
+    jobs: Mutex<Vec<WideBatch>>,
     more: std::sync::Condvar,
 }
 
@@ -883,58 +849,6 @@ struct Workers {
 struct WideBatch {
     id: u64,
     jobs: std::collections::VecDeque<Job>,
-    completion: Arc<WideCompletion>,
-}
-
-/// Each job publishes its writes through one AcqRel completion chain.
-/// The last job alone takes the wait gate to prevent a lost wakeup.
-struct WideCompletion {
-    remaining: std::sync::atomic::AtomicUsize,
-    gate: Mutex<()>,
-    done: std::sync::Condvar,
-}
-
-impl WideCompletion {
-    fn new(count: usize) -> Self {
-        Self {
-            remaining: std::sync::atomic::AtomicUsize::new(count),
-            gate: Mutex::new(()),
-            done: std::sync::Condvar::new(),
-        }
-    }
-
-    fn remaining(&self) -> usize {
-        self.remaining.load(Ordering::Acquire)
-    }
-
-    fn finish(&self) {
-        if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
-            let _gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
-            self.done.notify_one();
-        }
-    }
-
-    fn wait(&self) {
-        if self.remaining() != 0 {
-            let mut gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
-            while self.remaining() != 0 {
-                gate = self.done.wait(gate).unwrap_or_else(|e| e.into_inner());
-            }
-        }
-    }
-}
-
-/// Keep the original allocation instead of wrapping the job in another box.
-struct WideJob {
-    job: Job,
-    completion: Arc<WideCompletion>,
-}
-
-impl WideJob {
-    fn run(self) {
-        (self.job)();
-        self.completion.finish();
-    }
 }
 
 thread_local! {
@@ -962,31 +876,22 @@ pub(crate) fn wide_stats() -> [u64; 7] {
 }
 
 /// The next job: the first batch's; empty batches are let go.
-fn next_job(batches: &mut std::collections::VecDeque<WideBatch>) -> Option<WideJob> {
-    let batch = batches.front_mut()?;
-    // The queue contains only nonempty batches.
-    let job = batch.jobs.pop_front().expect("nonempty wide batch");
-    let completion = Arc::clone(&batch.completion);
-    if batch.jobs.is_empty() {
-        let _ = batches.pop_front();
-    }
-    Some(WideJob { job, completion })
-}
-
-fn wide_threads() -> usize {
-    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *N.get_or_init(|| std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6))
+fn next_job(batches: &mut Vec<WideBatch>) -> Option<Job> {
+    let pick = batches.iter().position(|b| !b.jobs.is_empty())?;
+    let job = batches[pick].jobs.pop_front();
+    batches.retain(|b| !b.jobs.is_empty());
+    job
 }
 
 fn workers() -> &'static Workers {
     static WORKERS: std::sync::OnceLock<Workers> = std::sync::OnceLock::new();
     static STARTED: std::sync::Once = std::sync::Once::new();
     let workers = WORKERS.get_or_init(|| Workers {
-        jobs: Mutex::new(std::collections::VecDeque::new()),
+        jobs: Mutex::new(Vec::new()),
         more: std::sync::Condvar::new(),
     });
     STARTED.call_once(|| {
-        let n = wide_threads();
+        let n = std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6);
         for i in 0..n {
             let _ = std::thread::Builder::new().name(format!("larp-wide-{i}")).spawn(move || {
                 crate::host::frame_thread();
@@ -1003,7 +908,7 @@ fn workers() -> &'static Workers {
                         }
                     };
                     let _zone = larp_tracy::zone!("refresh job");
-                    job.run();
+                    job();
                 }
             });
         }
@@ -1026,32 +931,31 @@ fn wide(jobs: Vec<Job>) {
     let behind = WIDE_BEHIND.with(|b| b.get());
     let started = std::time::Instant::now();
     let workers = workers();
-    let left = Arc::new(WideCompletion::new(jobs.len()));
-    // Build the batch outside the queue lock.
-    let wake = jobs.len() - 1;
-    let batch = WideBatch {
-        id,
-        jobs: jobs.into(),
-        completion: Arc::clone(&left),
-    };
+    let left = Arc::new((Mutex::new(jobs.len()), std::sync::Condvar::new()));
     {
         let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
-        queue.push_back(batch);
+        let jobs = jobs
+            .into_iter()
+            .map(|job| {
+                let left = left.clone();
+                Box::new(move || {
+                    job();
+                    let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
+                    *n -= 1;
+                    if *n == 0 {
+                        left.1.notify_all();
+                    }
+                }) as Job
+            })
+            .collect();
+        queue.push(WideBatch { id, jobs });
     }
-    // The submitting thread also executes jobs. Small batches need fewer wakes.
-    if wake >= wide_threads() {
-        workers.more.notify_all();
-    } else {
-        for _ in 0..wake {
-            workers.more.notify_one();
-        }
-    }
-    // Return when our own batch is finished instead of draining later batches.
-    while left.remaining() != 0 {
+    workers.more.notify_all();
+    loop {
         let job = {
             let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
             // Whatever is at the head of the line.
-            let foreign = queue.front().is_some_and(|b| b.id != id);
+            let foreign = queue.iter().position(|b| !b.jobs.is_empty()).is_some_and(|i| queue[i].id != id);
             let job = next_job(&mut queue);
             if foreign && job.is_some() {
                 WIDE_POOL[6].fetch_add(1, Ordering::Relaxed);
@@ -1061,14 +965,18 @@ fn wide(jobs: Vec<Job>) {
         match job {
             Some(job) => {
                 let _zone = larp_tracy::zone!("refresh job");
-                job.run()
+                job()
             }
             None => break,
         }
     }
     let ran = started.elapsed();
-    let _noted = crate::stall::doing(crate::stall::Doing::WideWait, left.remaining() as u64);
-    left.wait();
+    let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
+    let _noted = crate::stall::doing(crate::stall::Doing::WideWait, *n as u64);
+    while *n > 0 {
+        n = left.1.wait(n).unwrap_or_else(|e| e.into_inner());
+    }
+    drop(n);
     let at = if behind { 3 } else { 0 };
     WIDE_POOL[at].fetch_add(1, Ordering::Relaxed);
     WIDE_POOL[at + 1].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -1235,23 +1143,25 @@ pub(crate) fn find_all(work: &[(Arc<Shadow>, usize, usize)]) -> Vec<Vec<(usize, 
 /// (offset, bytes) in order. On several threads ([`wide`]), in pieces of
 /// work of about [`WIDE_JOB`] bytes that hold whole pieces.
 fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usize, usize)>> {
-    // Publish into per-job slots in scan order, independent of execution order.
-    type Found = Vec<(usize, usize, usize)>;
-    type Part = (usize, usize, usize, usize, usize, usize);
-    let mut results: Vec<Arc<std::sync::OnceLock<Found>>> = Vec::new();
+    // What a job finds: (which scan, its place among that scan's jobs, the
+    // pieces).
+    type Found = Vec<(usize, usize, Vec<(usize, usize)>)>;
+    // A job's part of a scan: the scan, then which and place.
+    type Part = (usize, usize, usize, usize, usize, usize, usize);
+    let found: Arc<Mutex<Found>> = Arc::default();
     let mut jobs: Vec<Job> = Vec::new();
     let mut group: Vec<Part> = Vec::new();
     let mut bytes = 0;
-    let mut flush = |group: &mut Vec<Part>, jobs: &mut Vec<Job>| {
+    let flush = |group: &mut Vec<Part>, jobs: &mut Vec<Job>| {
         let group = std::mem::take(group);
         if group.is_empty() {
             return;
         }
-        let result = Arc::new(std::sync::OnceLock::new());
-        results.push(Arc::clone(&result));
+        let found = found.clone();
         jobs.push(Box::new(move || {
-            let mut mine: Found = Vec::new();
-            for (data, before, start, from, to, which) in group {
+            let mut mine: Found = Vec::with_capacity(group.len());
+            for (data, before, start, from, to, which, place) in group {
+                let mut pieces = Vec::new();
                 let mut at = from;
                 while at < to {
                     let n = (PIECE - (start + at) % PIECE).min(to - at);
@@ -1266,17 +1176,18 @@ fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usiz
                         )
                     };
                     if now != old {
-                        mine.push((which, at, n));
+                        pieces.push((at, n));
                     }
                     at += n;
                 }
+                mine.push((which, place, pieces));
             }
-            assert!(result.set(mine).is_ok(), "wide result set twice");
+            found.lock().unwrap_or_else(|e| e.into_inner()).extend(mine);
         }));
     };
     let count = scans.len();
     for (which, (data, before, start, from, to)) in scans.into_iter().enumerate() {
-        let mut at = from;
+        let (mut at, mut place) = (from, 0);
         while at < to {
             // Cut where pieces end, so that every job sees whole pieces.
             let room = (WIDE_JOB - bytes).max(PIECE);
@@ -1287,8 +1198,9 @@ fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usiz
                     next = (at + PIECE - (start + at) % PIECE).min(to);
                 }
             }
-            group.push((data, before, start, at, next, which));
+            group.push((data, before, start, at, next, which, place));
             bytes += next - at;
+            place += 1;
             at = next;
             if bytes >= WIDE_JOB {
                 flush(&mut group, &mut jobs);
@@ -1298,12 +1210,11 @@ fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usiz
     }
     flush(&mut group, &mut jobs);
     wide(jobs);
+    let mut found = std::mem::take(&mut *found.lock().unwrap_or_else(|e| e.into_inner()));
+    found.sort_unstable_by_key(|f| (f.0, f.1));
     let mut out = vec![Vec::new(); count];
-    for result in results {
-        // wide() waits for every job before returning.
-        for &(which, at, len) in result.get().expect("wide result missing") {
-            out[which].push((at, len));
-        }
+    for (which, _, pieces) in found {
+        out[which].extend(pieces);
     }
     out
 }
@@ -2421,7 +2332,6 @@ impl Shadow {
         // just after the range's refresh (a part declared earlier has not
         // been refreshed since, and keeps the bytes taken then).
         let mut parts = vec![self.inside(address, len)];
-        let mut rest = Vec::new();
         for &(a, e) in pending.iter() {
             // (Most declared ranges lie elsewhere in the copy. A closed
             // range has no bytes in the snapshot.)
@@ -2429,8 +2339,8 @@ impl Shadow {
                 continue;
             }
             let (a, e) = self.inside(a, e - a);
-            rest.clear();
-            for &(from, to) in &parts {
+            let mut rest = Vec::with_capacity(parts.len() + 1);
+            for (from, to) in parts {
                 if e <= from || a >= to {
                     rest.push((from, to));
                     continue;
@@ -2442,10 +2352,7 @@ impl Shadow {
                     rest.push((e, to));
                 }
             }
-            std::mem::swap(&mut parts, &mut rest);
-            if parts.is_empty() {
-                break;
-            }
+            parts = rest;
         }
         pending.push(range);
         let taken: usize = parts.iter().map(|&(from, to)| to.saturating_sub(from)).sum();
@@ -2875,7 +2782,7 @@ impl Shadow {
         if from >= to {
             return 0;
         }
-        let busy: Vec<(usize, usize)> = self
+        let mut busy: Vec<(usize, usize)> = self
             .pending
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -2883,39 +2790,48 @@ impl Shadow {
             .copied()
             .filter(|&(a, e)| a < to && e > from)
             .collect();
-        // Compute the gaps once. No heap allocation for the common case
-        // without overlapping GPU writes. All refresh paths use the same
-        // exclusions; no dirty-range or synchronization rule is changed.
-        let had_busy = !busy.is_empty();
-        let single = [(from, to)];
-        let computed;
-        let gaps: &[(usize, usize)] = if had_busy {
-            computed = outside(from, to, busy);
-            &computed
-        } else {
-            &single
-        };
+        // Diagnostics: the bytes left alone under shader writes
+        // (`crate::askwhy`).
         #[cfg(feature = "diagnostics")]
-        if had_busy && crate::askwhy::on() {
-            let left: usize = gaps.iter().map(|r| r.1 - r.0).sum();
+        if !busy.is_empty() && crate::askwhy::on() {
+            let left: usize = outside(from, to, busy.clone()).iter().map(|r| r.1 - r.0).sum();
             crate::askwhy::busy(to - from - left);
         }
+        // Diagnostics: the write-combined heap's bytes asked about, by
+        // class (`crate::wcheap`).
         #[cfg(feature = "diagnostics")]
         if crate::regions::meets_wc_heap(from, to - from) {
-            crate::wcheap::refresh(&self.held, gaps);
+            crate::wcheap::refresh(&self.held, &outside(from, to, busy.clone()));
         }
+        // Final ranges there (`crate::finals`): taken once per generation,
+        // never asked about; the rest as below.
         if crate::finals::touches(from, to) {
-            if let Some(bytes) = self.update_final(gaps) {
+            if let Some(bytes) = self.update_final(&outside(from, to, busy.clone())) {
                 return bytes;
             }
         }
-        if had_busy {
+        if !busy.is_empty() {
+            // Around ranges shaders are writing: the gaps, each as below
+            // (in the world most submissions have such ranges; copying the
+            // gaps whole cost ~1 s per frame).
+            busy.sort_unstable();
+            let mut gaps = Vec::new();
+            let mut at = from;
+            for (a, e) in busy {
+                if a > at {
+                    gaps.push((at, a));
+                }
+                at = at.max(e);
+            }
+            if at < to {
+                gaps.push((at, to));
+            }
             #[cfg(feature = "diagnostics")]
             {
                 GAPS[0].fetch_add(1, Ordering::Relaxed);
                 GAPS[1].fetch_add(gaps.len() as u64, Ordering::Relaxed);
             }
-            return gaps.iter().map(|&(a, e)| self.update_free(a, e)).sum();
+            return gaps.into_iter().map(|(a, e)| self.update_free(a, e)).sum();
         }
         self.update_free(from, to)
     }
@@ -3179,7 +3095,7 @@ impl Shadow {
             return (0, 0, 0);
         };
         let busy = self.busy(from, to);
-        let free = outside_many(&ranges, busy);
+        let free: Vec<(usize, usize)> = ranges.iter().flat_map(|&(lo, hi)| outside(lo, hi, busy.clone())).collect();
         let mut copied = 0;
         for &(lo, hi) in &free {
             // Final ranges there (`crate::finals`): taken once per
@@ -5289,105 +5205,5 @@ mod grid_start_tests {
     #[test]
     fn no_element_no_grid() {
         assert_eq!(grid_start(100, 0, LEAD), None);
-    }
-}
-
-#[cfg(test)]
-mod rtx_worker_tests {
-    use super::*;
-    use std::sync::atomic::AtomicUsize;
-
-    #[test]
-    fn concurrent_batches_complete_once() {
-        std::thread::scope(|scope| {
-            for producer in 0..8 {
-                let _ = scope.spawn(move || {
-                    for round in 0..300 {
-                        let count = (producer * 23 + round * 17) % 65;
-                        let writes = Arc::new((0..count).map(|_| AtomicUsize::new(0)).collect::<Vec<_>>());
-                        let jobs: Vec<Job> = (0..count).map(|i| {
-                            let writes = Arc::clone(&writes);
-                            Box::new(move || {
-                                if (round + i) % 7 == 0 { std::thread::yield_now(); }
-                                let _ = writes[i].fetch_add(1, Ordering::Relaxed);
-                            }) as Job
-                        }).collect();
-                        wide(jobs);
-                        for write in writes.iter() {
-                            assert_eq!(write.load(Ordering::Relaxed), 1);
-                        }
-                    }
-                });
-            }
-        });
-    }
-}
-
-#[cfg(test)]
-mod rtx_scan_tests {
-    use super::*;
-
-    #[test]
-    fn scan_matches_direct_reference() {
-        assert!(find_pieces(Vec::new()).is_empty());
-        let mut buffers = Vec::new();
-        for which in 0..31usize {
-            let len = if which % 7 == 0 { WIDE_JOB * 2 + 77 } else { which * 4531 + 19 };
-            let before = vec![0x42u8; len];
-            let mut now = before.clone();
-            for p in (which..len).step_by(PIECE / 2 + 3) {
-                now[p] ^= 0x12;
-            }
-            let start = which * 311;
-            let from = (which * 13).min(len);
-            let to = if which % 5 == 0 { from } else { len };
-            buffers.push((now, before, start, from, to));
-        }
-        let scans = buffers.iter().map(|(now, before, start, from, to)| {
-            (now.as_ptr() as usize, before.as_ptr() as usize, *start, *from, *to)
-        }).collect();
-        let actual = find_pieces(scans);
-        let expected: Vec<Vec<(usize, usize)>> = buffers.iter().map(|(now, before, start, from, to)| {
-            let mut at = *from;
-            let mut out = Vec::new();
-            while at < *to {
-                let n = (PIECE - (*start + at) % PIECE).min(*to - at);
-                if now[at..at+n] != before[at..at+n] {
-                    out.push((at, n));
-                }
-                at += n;
-            }
-            out
-        }).collect();
-        assert_eq!(actual, expected);
-    }
-}
-
-#[cfg(test)]
-mod rtx_range_tests {
-    use super::*;
-
-    #[test]
-    fn outside_many_matches_independent_subtractions() {
-        let mut seed = 0x2a9b_384du64;
-        let mut random = || {
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
-            (seed >> 32) as usize
-        };
-        for _ in 0..4000 {
-            let mut requests = Vec::new();
-            let mut end = 0;
-            for _ in 0..(random() % 25) {
-                let start = end + random() % 17;
-                end = start + 1 + random() % 31;
-                requests.push((start, end));
-            }
-            let busy: Vec<_> = (0..(random() % 60)).map(|_| {
-                let a = random() % 600;
-                (a, a + 1 + random() % 80)
-            }).collect();
-            let expected: Vec<_> = requests.iter().flat_map(|&(a,b)| outside(a,b,busy.clone())).collect();
-            assert_eq!(outside_many(&requests,busy),expected);
-        }
     }
 }
