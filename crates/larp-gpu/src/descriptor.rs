@@ -180,6 +180,51 @@ fn shader_slot<'a>(handle: u64) -> Option<(&'a Heap, u32)> {
     Some((heap, heap.index(handle)?))
 }
 
+/// Mirror contiguous slots with one heap lookup when the full range is
+/// in the same heap. Otherwise keep the original per-slot lookup behavior.
+/// Adapted from LARP #1799; fallback also covers a non-visible first slot.
+fn mirror_range(dst: u64, count: u32, step: u64, by: host::By) {
+    let each = || {
+        for i in 0..u64::from(count) {
+            mirror(dst + i * step, by);
+        }
+    };
+    if count <= 1 {
+        each();
+        return;
+    }
+    let Some((heap, first)) = shader_slot(dst) else {
+        each();
+        return;
+    };
+    if step == 0 || Some(step) != increment(heap.desc.kind).map(u64::from)
+        || u64::from(first) + u64::from(count) > u64::from(heap.desc.count)
+    {
+        each();
+        return;
+    }
+    if let Some(host) = heap.host.get() {
+        if let Some(host) = host {
+            for i in 0..count {
+                host.mirror_by(first + i, dst + u64::from(i) * step, by);
+            }
+        }
+        return;
+    }
+    let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
+    match heap.host.get() {
+        None => pending.extend(first..first + count),
+        Some(host) => {
+            drop(pending);
+            if let Some(host) = host {
+                for i in 0..count {
+                    host.mirror_by(first + i, dst + u64::from(i) * step, by);
+                }
+            }
+        }
+    }
+}
+
 /// Makes the host descriptor for what the title wrote at `handle`, if it
 /// is in a shader-visible heap.
 fn mirror(handle: u64, by: host::By) {
@@ -1709,9 +1754,7 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
             // SAFETY: both ranges are descriptor slots the title owns.
             unsafe { std::ptr::copy((src + at) as *const u8, (dst + at) as *mut u8, step as usize) };
         }
-        for i in 0..u64::from(count) {
-            mirror(dst + i * step, host::By::Write);
-        }
+        mirror_range(dst, count, step, host::By::Write);
         // The only writes into the title's persistent tables.
         if kind == VIEWS_KIND {
             crate::tablefill::written(dst, len);
