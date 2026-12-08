@@ -1162,6 +1162,24 @@ fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usiz
         let found = found.clone();
         jobs.push(Box::new(move || {
             let mut mine: Found = Vec::with_capacity(group.len());
+            let gpu_flags = if crate::overdrive_live_cuda::scan_enabled() {
+                let mut inputs = Vec::new();
+                for &(data, before, start, from, to, _, _) in &group {
+                    let mut at = from;
+                    while at < to && inputs.len() <= 256 {
+                        let n = (PIECE - (start + at) % PIECE).min(to - at);
+                        inputs.push(crate::overdrive_live_cuda::ScanInput {
+                            now: (data + at) as *const u8, old: (before + at) as *const u8, len: n as u32,
+                        });
+                        at += n;
+                    }
+                    if inputs.len() > 256 { break; }
+                }
+                // SAFETY: the same immutable, live snapshots used in the stock
+                // comparison below; find_all keeps them alive until all jobs join.
+                unsafe { crate::overdrive_live_cuda::scan(&inputs) }
+            } else { None };
+            let mut flags = gpu_flags.as_ref().map(|v| v.iter());
             for (data, before, start, from, to, which, place) in group {
                 let mut pieces = Vec::new();
                 let mut at = from;
@@ -1177,7 +1195,8 @@ fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usiz
                             std::slice::from_raw_parts((before + at) as *const u8, n),
                         )
                     };
-                    if now != old {
+                    let changed = flags.as_mut().and_then(|it| it.next()).map_or_else(|| now != old, |&v| v != 0);
+                    if changed {
                         pieces.push((at, n));
                     }
                     at += n;

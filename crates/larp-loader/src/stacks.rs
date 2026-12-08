@@ -33,6 +33,7 @@ thread_local! {
 /// Reads `LARP_STACKS` and, if set, starts a thread that prints every
 /// thread's stack at each listed time (seconds from now).
 pub fn dump_stacks_on_schedule() {
+    start_ai_discovery();
     let Ok(list) = std::env::var("LARP_STACKS") else {
         return;
     };
@@ -223,4 +224,28 @@ fn name_of(thread: HANDLE) -> String {
         LocalFree(name.cast::<c_void>());
         text
     }
+}
+
+/// Bounded diagnostic-only stack snapshots, using the existing unwinder.
+/// Run a repeatable idle and driving session separately; compare module RVAs.
+/// This identifies candidates, not their ABI or semantic identity.
+fn start_ai_discovery() {
+    if std::env::var("LARP_OVERDRIVE_AI_TRACE").as_deref() != Ok("1") { return; }
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let delay = std::env::var("LARP_OVERDRIVE_AI_DELAY_S").ok()
+            .and_then(|s| s.parse::<u64>().ok()).unwrap_or(120).clamp(5, 1800);
+        let count = std::env::var("LARP_OVERDRIVE_AI_SAMPLES").ok()
+            .and_then(|s| s.parse::<u32>().ok()).unwrap_or(12).clamp(1, 30);
+        let _ = std::thread::Builder::new().name("overdrive-ai-discovery".into()).spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(delay));
+            for sample in 0..count {
+                let t = std::time::Instant::now();
+                eprintln!("OVERDRIVE_AI_BEGIN sample={sample}");
+                dump_stacks();
+                eprintln!("OVERDRIVE_AI_END sample={sample} elapsed_ms={}", t.elapsed().as_millis());
+                if sample + 1 < count { std::thread::sleep(std::time::Duration::from_secs(2)); }
+            }
+        });
+    });
 }

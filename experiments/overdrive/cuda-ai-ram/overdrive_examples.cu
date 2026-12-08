@@ -12,4 +12,24 @@ void ai_test(){constexpr int n=4096;auto e=scene(n);std::vector<Result> out(n);D
 void memory_test(){constexpr int n=PAGE*256+17,cap=64;std::vector<uint8_t>a(n),b(n);Device<uint8_t> da(n),db(n),payload(cap*PAGE);Device<int> count(1),idx(cap);CUDA(cudaMemcpy(da.p,a.data(),n,cudaMemcpyHostToDevice));for(int mode=0;mode<4;++mode){b=a;if(mode==1){b[0]=1;b[PAGE*23+7]=2;b[n-1]=3;}if(mode==2)for(int p=0;p<256;++p)b[p*PAGE]=1;if(mode==3)b[n-1]=7;auto expected=cpu_dirty(a,b);CUDA(cudaMemcpy(db.p,b.data(),n,cudaMemcpyHostToDevice));CUDA(cudaMemset(count.p,0,sizeof(int)));dirty<<<(n+PAGE-1)/PAGE,256>>>(da.p,db.p,n,cap,count.p,idx.p,payload.p);CUDA(cudaGetLastError());int actual;CUDA(cudaMemcpy(&actual,count.p,sizeof(int),cudaMemcpyDeviceToHost));if(actual!=(int)expected.size())throw std::runtime_error("dirty count mismatch");if(actual<=cap){std::vector<int> ids(actual);std::vector<uint8_t> bytes(actual*PAGE);if(actual){CUDA(cudaMemcpy(ids.data(),idx.p,actual*sizeof(int),cudaMemcpyDeviceToHost));CUDA(cudaMemcpy(bytes.data(),payload.p,actual*PAGE,cudaMemcpyDeviceToHost));}for(int k=0;k<actual;++k){int p=ids[k];if(p<0||p>=(n+PAGE-1)/PAGE)throw std::runtime_error("bad page index");int len=std::min(PAGE,n-p*PAGE);if(!std::equal(bytes.begin()+k*PAGE,bytes.begin()+k*PAGE+len,b.begin()+p*PAGE))throw std::runtime_error("payload mismatch");}std::sort(ids.begin(),ids.end());if(ids!=expected)throw std::runtime_error("dirty indices mismatch");}std::cout<<"GPU dirty case "<<mode<<" PASS: "<<actual<<" pages"<<(actual>cap?"; overflow correctly detected; full fallback required":"; compact payload verified")<<"\n";}}
 extern "C" int overdrive_compare_bounds(uint32_t,int32_t,const uint8_t*,const uint8_t*,uint32_t,uint32_t*,uint32_t*) noexcept;
 void live_bounds_test(const cudaDeviceProp& p){uint32_t lo;int32_t hi;std::memcpy(&lo,p.luid,4);std::memcpy(&hi,p.luid+4,4);std::vector<uint8_t>a(65552),b=a;for(int i=0;i<4;++i){b=a;if(i==1)b.back()=1;if(i==2){b[3]=1;b[4097]=2;}if(i==3)std::fill(b.begin(),b.end(),255);uint32_t first=0,last=0;if(overdrive_compare_bounds(lo,hi,a.data(),b.data(),(uint32_t)a.size(),&first,&last)!=1)throw std::runtime_error("live bounds call failed");uint32_t ef=(uint32_t)a.size(),el=0;for(uint32_t j=0;j<a.size();++j)if(a[j]!=b[j]){ef=std::min(ef,j);el=j;}if(first!=ef||last!=el)throw std::runtime_error("live bounds mismatch");}std::cout<<"Live CUDA bounds synthetic parity PASS\n";}
-int main(){try{int dev=0;CUDA(cudaSetDevice(dev));cudaDeviceProp prop;CUDA(cudaGetDeviceProperties(&prop,dev));std::cout<<"Device: "<<prop.name<<"\n";ai_test();memory_test();live_bounds_test(prop);return 0;}catch(const std::exception& e){std::cerr<<e.what()<<"\n";return 1;}}
+
+struct ScanInput { const uint8_t* now; const uint8_t* old; uint32_t len; };
+extern "C" int overdrive_scan_pages(uint32_t,int32_t,const ScanInput*,uint32_t,uint32_t*) noexcept;
+void batch_test(const cudaDeviceProp& p) {
+    uint32_t lo;int32_t hi;std::memcpy(&lo,p.luid,4);std::memcpy(&hi,p.luid+4,4);
+    std::vector<uint8_t>a(16*65536),b=a;std::vector<ScanInput> in;
+    for(unsigned i=0;i<16;++i)in.push_back({a.data()+i*65536,b.data()+i*65536,i==15?17u:65536u});
+    uint32_t flags[16];
+    for(unsigned mode=0;mode<4;++mode){
+      std::fill(b.begin(),b.end(),0);
+      if(mode==1){b[0]=1;b[3*65536+65535]=2;b[15*65536+16]=7;}
+      if(mode==2)std::fill(b.begin(),b.end(),255);
+      if(mode==3)b[15*65536+17]=1;
+      if(overdrive_scan_pages(lo,hi,in.data(),16,flags)!=1)throw std::runtime_error("batch CUDA failure");
+      for(unsigned i=0;i<16;++i)if(flags[i]!=(unsigned)(std::memcmp(in[i].now,in[i].old,in[i].len)!=0))
+          throw std::runtime_error("batch parity mismatch");
+    }
+    std::cout<<"CUDA batch scan parity PASS\n";
+}
+
+int main(){try{int dev=0;CUDA(cudaSetDevice(dev));cudaDeviceProp prop;CUDA(cudaGetDeviceProperties(&prop,dev));std::cout<<"Device: "<<prop.name<<"\n";ai_test();memory_test();live_bounds_test(prop);batch_test(prop);return 0;}catch(const std::exception& e){std::cerr<<e.what()<<"\n";return 1;}}
