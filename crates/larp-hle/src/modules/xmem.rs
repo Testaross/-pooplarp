@@ -1037,9 +1037,16 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         }
     };
     let pool = n == ALIAS_POOL_PAGES.load(std::sync::atomic::Ordering::Relaxed);
-    let mut handle = if pool { make(SEC_RESERVE) } else { make(SEC_COMMIT) };
-    let whole = !pool && !handle.is_null();
-    if !whole && !pool {
+    // Experimental: keep guest page IDs and alias rules unchanged; commit
+    // ordinary section pages in the existing commit() path when mapped.
+    // Do not enable by default: this shifts some allocation failures and
+    // commit overhead from allocation time to mapping time.
+    static LAZY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let lazy = *LAZY.get_or_init(|| std::env::var_os("LARP_OVERDRIVE_LAZY_COMMIT").is_some_and(|v| v == "1"));
+    let reserve = pool || lazy;
+    let mut handle = if reserve { make(SEC_RESERVE) } else { make(SEC_COMMIT) };
+    let whole = !reserve && !handle.is_null();
+    if !whole && !reserve {
         let error = std::io::Error::last_os_error();
         tracing::warn!(
             n,

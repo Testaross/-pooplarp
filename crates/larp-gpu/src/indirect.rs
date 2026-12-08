@@ -69,7 +69,7 @@ static const uint BUDGET = 1u << 27;
 static const uint MOST_DRAW = 1u << 23;
 // Groups of one dispatch; more run empty.
 static const uint GROUPS = 1u << 20;
-static const uint SPLIT = 2;
+static const uint SPLIT = 4;
 // Each group charges the budget once: the costs of its records go here,
 // one thread charges their sum, saturating as each record would in lane
 // order, and every thread then reads whether its own record fitted. A
@@ -444,7 +444,7 @@ fn validate_layout(
 
 /// The parts [`bound_split`] makes of a dispatch, the most groups of each,
 /// and the bytes between them.
-pub(crate) const SPLIT: u32 = 2;
+pub(crate) const SPLIT: u32 = 4;
 pub(crate) const PART: u32 = 65_535;
 pub(crate) const PART_BYTES: u64 = 12;
 
@@ -922,7 +922,7 @@ mod clamp_shader_tests {
         let (split_budget, split_budget_p) = make_shared(256);
         // SAFETY: writing 3 dwords into 256-byte buffer.
         unsafe {
-            *split_src_p.add(0) = 115_200;
+            *split_src_p.add(0) = 259_200;
             *split_src_p.add(1) = 1;
             *split_src_p.add(2) = 1;
         }
@@ -1056,10 +1056,12 @@ mod clamp_shader_tests {
             assert_eq!(*ov_budget_p.add(5), 1, "only record 2 overflowed");
             assert_eq!(*ov_budget_p.add(6), 4, "all 4 records counted");
 
-            // Verify Case 2 (compute split: 65535 + 49665 = 115200).
+            // Verify Case 2 (native 4K FinalGather: 3 * 65535 + 62595 = 259200).
             assert_eq!((*split_dst_p.add(0), *split_dst_p.add(1), *split_dst_p.add(2)), (65_535, 1, 1));
-            assert_eq!((*split_dst_p.add(3), *split_dst_p.add(4), *split_dst_p.add(5)), (49_665, 1, 1));
-            assert_eq!(*split_budget_p.add(0), 115_200 * 64);
+            assert_eq!((*split_dst_p.add(3), *split_dst_p.add(4), *split_dst_p.add(5)), (65_535, 1, 1));
+            assert_eq!((*split_dst_p.add(6), *split_dst_p.add(7), *split_dst_p.add(8)), (65_535, 1, 1));
+            assert_eq!((*split_dst_p.add(9), *split_dst_p.add(10), *split_dst_p.add(11)), (62_595, 1, 1));
+            assert_eq!(*split_budget_p.add(0), 259_200 * 64);
             assert_eq!(*split_budget_p.add(5), 0);
             assert_eq!(*split_budget_p.add(6), 1);
 
@@ -1085,6 +1087,21 @@ mod clamp_shader_tests {
             assert_eq!(*wrap_budget_p.add(0), 1u32 << 27, "budget must saturate at BUDGET");
             assert_eq!(*wrap_budget_p.add(5), 62, "records 2..64 (62 records) must be clamped");
             assert_eq!(*wrap_budget_p.add(6), 64, "all 64 records counted");
+        }
+    }
+}
+
+#[cfg(test)]
+mod overdrive_split_tests {
+    use super::*;
+    #[test]
+    fn final_gather_fits_four_dispatch_parts() {
+        assert!(SOURCE.contains(&format!("static const uint SPLIT = {SPLIT};")));
+        for (w,h) in [(2560u32,1440u32),(3440,1440),(3840,2160),(5120,1440)] {
+            let groups = w.div_ceil(16) * h.div_ceil(16) * 8;
+            assert!(groups <= SPLIT * PART);
+            let parts: Vec<_> = (0..SPLIT).map(|part| groups.saturating_sub(part*PART).min(PART)).collect();
+            assert_eq!(parts.iter().sum::<u32>(), groups);
         }
     }
 }

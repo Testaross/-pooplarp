@@ -7036,11 +7036,13 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     let zone = crate::submitzones::within(crate::submitzones::Kind::Landings);
     let waiting = std::time::Instant::now();
     let noted = crate::stall::doing(crate::stall::Doing::LineWait, why as u64);
+    let trace_wait = crate::overdrive_trace::Wait::begin("relay", why as u64, None, None, None);
     while !done(&line) {
         line = LINE_LANDED.wait(line).unwrap_or_else(|e| e.into_inner());
     }
     drop(noted);
     drop(line);
+    drop(trace_wait);
     drop(zone);
     stood(waiting);
     working(was_working);
@@ -7128,7 +7130,7 @@ fn relay_worker() {
                 // SAFETY: the flight's queue's fence and this thread's event.
                 let waited = unsafe {
                     host.fences[queue].SetEventOnCompletion(target, event).map(|()| {
-                        wait_card(event, "the relay");
+                        wait_card(event, "the relay", queue, target, None);
                     })
                 };
                 if waited.is_err() {
@@ -8198,6 +8200,9 @@ impl Host {
         if copies.is_empty() {
             return;
         }
+        if crate::overdrive_trace::enabled() {
+            crate::overdrive_trace::copy_batch(number, self.copy_sent.load(Ordering::Acquire).saturating_add(1), copies.len(), copies.iter().map(|c| c.len).fold(0u64, u64::saturating_add));
+        }
         let opt = crate::perf_flags::opt_copy_batch();
         let info = |i: usize| {
             let c = &copies[i];
@@ -8341,6 +8346,7 @@ impl Host {
             fail(format_args!("a host queue could not be told to wait for the copy queue ({e})"));
         }
         COPY_WAITS[1].fetch_add(1, Ordering::Relaxed);
+        crate::overdrive_trace::queue_wait("copy", queue, value, 0);
         crate::cardzones::behind(queue, crate::cardzones::WAIT_COPY);
     }
 
@@ -9397,7 +9403,7 @@ impl Host {
                 self.card_sent(crate::queues::GRAPHICS);
                 fence.SetEventOnCompletion(sent, event)?;
                 let _waiting = larp_tracy::zone!("wait: the card (a level read back)");
-                wait_card(event, "a mip level read back");
+                wait_card(event, "a mip level read back", crate::queues::GRAPHICS, sent, Some(total as u64));
                 Ok(())
             })()
         };
@@ -9553,7 +9559,7 @@ impl Host {
                 self.card_sent(crate::queues::GRAPHICS);
                 fence.SetEventOnCompletion(sent, event)?;
                 let waiting = larp_tracy::zone!("wait: the card (card copies fetched)");
-                wait_card(event, "the relay's fetch");
+                wait_card(event, "the relay's fetch", crate::queues::GRAPHICS, sent, None);
                 drop(waiting);
                 Ok(after)
             })()
@@ -9984,7 +9990,7 @@ impl Host {
                     let value = self.signal(submitted, crate::queues::GRAPHICS)?;
                     self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)?;
                     let was_working = working(false);
-                    wait_card(self.event, "a submission waited for at once");
+                    wait_card(self.event, "a submission waited for at once", crate::queues::GRAPHICS, value, None);
                     stood(waiting);
                     working(was_working);
                     Ok(())
@@ -10048,6 +10054,7 @@ impl Host {
             fail(format_args!("a host queue could not be told to wait for the other ({e})"));
         }
         waited[queue] = value;
+        crate::overdrive_trace::queue_wait("other", queue, value, why as u64);
         crate::queues::waited(queue, why);
         crate::cardzones::behind(queue, crate::cardzones::WAIT_OTHER);
         // For the card's clock: the queue stands at this wait once what
@@ -10363,6 +10370,7 @@ impl Host {
         if let Err(e) = unsafe { self.copy_queue.Wait(&self.tiles_fence, value) } {
             fail(format_args!("the copy queue could not be told to wait for the tile mappings ({e})"));
         }
+        crate::overdrive_trace::queue_wait("tiles_to_copy", usize::MAX, value, 0);
         crate::pieces::copies_waited();
     }
 
@@ -10490,6 +10498,7 @@ impl Host {
         if let Err(e) = unsafe { self.queues[crate::queues::COMPUTE].Wait(&fence, value) } {
             fail(format_args!("the compute queue could not be told to wait for the relay's fetch ({e})"));
         }
+        crate::overdrive_trace::queue_wait("relay_fetch", crate::queues::COMPUTE, value, crate::queues::WHY_FETCH as u64);
         crate::queues::waited(crate::queues::COMPUTE, crate::queues::WHY_FETCH);
         crate::cardzones::behind(crate::queues::COMPUTE, crate::cardzones::WAIT_FETCH);
     }
@@ -13924,7 +13933,8 @@ fn wait_long(event: HANDLE, what: &str) {
 /// line then shows whether the card is what it waits for (a shader that
 /// does not end, a fence nothing signals) or not; a removed device found
 /// after that ends the run ([`wait_long`]).
-fn wait_card(event: HANDLE, what: &'static str) {
+fn wait_card(event: HANDLE, what: &'static str, queue: usize, value: u64, bytes: Option<u64>) {
+    let _trace_wait = crate::overdrive_trace::Wait::begin(what, 0, Some(queue), Some(value), bytes);
     let _noted = crate::stall::doing(crate::stall::Doing::CardWait, 0);
     #[cfg(feature = "diagnostics")]
     {
