@@ -7151,6 +7151,7 @@ struct RelayFetch {
     sent: u64,
     /// Buffer, mapping, bytes.
     buffer: Option<(ID3D12Resource, usize, u64)>,
+    small_batches: u32,
 }
 
 /// The thread that lands flights ([`late`]): as soon as the card has run
@@ -9422,6 +9423,7 @@ impl Host {
                 event,
                 sent: 0,
                 buffer: None,
+                small_batches: 0,
             })
         }
     }
@@ -9599,9 +9601,29 @@ impl Host {
         let Some(f) = fetch.as_mut() else {
             fail(format_args!("no list, fence or event to fetch what shaders wrote to the card's memory"));
         };
-        if f.buffer.as_ref().is_none_or(|b| b.2 < total) {
-            let size = total.next_multiple_of(16 << 20);
-            f.buffer = self.shared_buffer(Pool::ReadBack, size).map(|(buffer, data)| (buffer, data as usize, size));
+        // Optional: reduce retained system-memory readback high-water marks.
+        // The relay owns this buffer and waited for its last GPU use before
+        // reaching here. Never discard it on a failed shrink allocation.
+        static RAM_OPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let ram_opt = *RAM_OPT.get_or_init(|| std::env::var_os("LARP_OVERDRIVE_RAM_OPT").is_some_and(|v| v == "1"));
+        let capacity = f.buffer.as_ref().map_or(0, |b| b.2);
+        if ram_opt && capacity > (16 << 20) && total <= capacity / 4 {
+            f.small_batches = f.small_batches.saturating_add(1);
+        } else {
+            f.small_batches = 0;
+        }
+        let grow = capacity < total;
+        let shrink = ram_opt && f.small_batches >= 32;
+        if grow || shrink {
+            let size = total.next_multiple_of(if ram_opt { 1 << 20 } else { 16 << 20 });
+            let new_buffer = self.shared_buffer(Pool::ReadBack, size).map(|(buffer, data)| (buffer, data as usize, size));
+            if new_buffer.is_some() || grow {
+                f.buffer = new_buffer;
+                if shrink && f.buffer.is_some() {
+                    eprintln!("overdrive RAM: relay readback capacity reduced from {capacity} to {size} bytes");
+                }
+            }
+            f.small_batches = 0;
         }
         let Some((buffer, data, _)) = f.buffer.clone() else {
             fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes)"));

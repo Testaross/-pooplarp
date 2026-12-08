@@ -3312,10 +3312,11 @@ impl Shadow {
         // does write it (the title's bytes put in under shader writes)
         // holds the lock held here.
         let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), gpu.len()) };
-        let Some(first) = first_difference(gpu, held) else {
+        let bounds = first_difference(gpu, held).map(|first| (first, last_difference(gpu, held).unwrap_or(first)));
+        crate::overdrive_live_cuda::validate(gpu, held, bounds);
+        let Some((first, last)) = bounds else {
             return 0;
         };
-        let last = last_difference(gpu, held).unwrap_or(first);
         let (at, n) = (at + first, last + 1 - first);
         let (gpu, held) = (&gpu[first..=last], &mut held[first..=last]);
         let skip: Vec<(usize, usize)> = {

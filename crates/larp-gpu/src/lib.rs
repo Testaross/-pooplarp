@@ -88,6 +88,7 @@ pub mod hdr;
 pub(crate) mod hudless;
 mod host;
 mod overdrive_trace;
+mod overdrive_live_cuda;
 pub mod nvapi;
 mod indirect;
 pub mod list;

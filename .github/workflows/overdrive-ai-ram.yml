@@ -13,11 +13,27 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: Jimver/cuda-toolkit@c35baa1a18fd1fc9dcf47c5bd839bf30559c0bc3
-        with:
-          cuda: '12.8.1'
-          method: network
-          sub-packages: '["nvcc","cudart","cudart_dev","thrust"]'
+      - name: Extract verified NVIDIA CUDA 12.8.1 redistribution archives
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $url = 'https://developer.download.nvidia.com/compute/cuda/redist'
+          $manifest = Invoke-RestMethod "$url/redistrib_12.8.1.json"
+          $root = Join-Path $env:RUNNER_TEMP 'cuda128'
+          New-Item -ItemType Directory -Path $root -Force | Out-Null
+          foreach ($name in @('cuda_nvcc','cuda_cudart','cuda_cccl')) {
+            $package = $manifest.$name.'windows-x86_64'
+            if (!$package.relative_path) { throw "Missing package $name" }
+            $zip = Join-Path $env:RUNNER_TEMP "$name.zip"
+            $dest = Join-Path $env:RUNNER_TEMP "$name-extracted"
+            Invoke-WebRequest "$url/$($package.relative_path)" -OutFile $zip
+            if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $package.sha256) { throw "Bad hash $name" }
+            Expand-Archive -Path $zip -DestinationPath $dest -Force
+            $top = Get-ChildItem $dest -Directory | Select-Object -First 1
+            Get-ChildItem $top.FullName | Copy-Item -Destination $root -Recurse -Force
+          }
+          "CUDA_PATH=$root" >> $env:GITHUB_ENV
+          (Join-Path $root 'bin') >> $env:GITHUB_PATH
       - name: Compile Ada CUDA examples and execute CPU reference tests
         shell: pwsh
         run: |
@@ -35,5 +51,6 @@ jobs:
           if-no-files-found: error
           path: |
             experiments/overdrive/cuda-ai-ram/overdrive_examples.exe
+            experiments/overdrive/cuda-ai-ram/overdrive_live_cuda.dll
             experiments/overdrive/cuda-ai-ram/reference_test.exe
             experiments/overdrive/cuda-ai-ram/README.md
