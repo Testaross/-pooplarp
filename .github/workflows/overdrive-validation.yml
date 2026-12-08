@@ -2,7 +2,7 @@ name: Overdrive v1.2.5 Windows validation
 
 on:
   push:
-    branches: [overdrive/v1.2.5]
+    branches: [overdrive/v1.2.5, overdrive/cuda-ai-ram]
   workflow_dispatch:
 
 permissions:

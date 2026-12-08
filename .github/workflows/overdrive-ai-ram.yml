@@ -1,0 +1,39 @@
+name: Overdrive CUDA AI + RAM examples
+on:
+  push:
+    branches: [overdrive/cuda-ai-ram]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  cuda-examples:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: Jimver/cuda-toolkit@c35baa1a18fd1fc9dcf47c5bd839bf30559c0bc3
+        with:
+          cuda: '12.8.1'
+          method: network
+          sub-packages: '["nvcc","cudart","cudart_dev","thrust"]'
+      - name: Compile Ada CUDA examples and execute CPU reference tests
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vs) { throw 'MSVC not found' }
+          $vcvars = Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
+          $cmd = 'call "' + $vcvars + '" && powershell -NoProfile -ExecutionPolicy Bypass -File experiments\overdrive\cuda-ai-ram\build.ps1 -CompileOnly'
+          cmd.exe /d /c $cmd
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Upload real CUDA examples (GPU execution requires local RTX GPU)
+        uses: actions/upload-artifact@v4
+        with:
+          name: overdrive-cuda-ai-ram-sm89
+          if-no-files-found: error
+          path: |
+            experiments/overdrive/cuda-ai-ram/overdrive_examples.exe
+            experiments/overdrive/cuda-ai-ram/reference_test.exe
+            experiments/overdrive/cuda-ai-ram/README.md

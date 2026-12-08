@@ -1,0 +1,17 @@
+param([switch]$CompileOnly)
+$ErrorActionPreference = 'Stop'
+Push-Location $PSScriptRoot
+try {
+    if (!(Get-Command nvcc.exe -ErrorAction SilentlyContinue)) { throw 'CUDA Toolkit nvcc.exe not found' }
+    if (!(Get-Command cl.exe -ErrorAction SilentlyContinue)) { throw 'MSVC cl.exe not found' }
+    & cl.exe /nologo /std:c++17 /EHsc /O2 reference_test.cpp /Fe:reference_test.exe
+    if ($LASTEXITCODE -ne 0) { throw 'CPU reference compilation failed' }
+    & .\reference_test.exe
+    if ($LASTEXITCODE -ne 0) { throw 'CPU reference tests failed' }
+    & nvcc.exe -std=c++17 -O3 -arch=sm_89 --cudart static -Xcompiler /EHsc overdrive_examples.cu -o overdrive_examples.exe
+    if ($LASTEXITCODE -ne 0) { throw 'CUDA compilation failed' }
+    if (!$CompileOnly) {
+        & .\overdrive_examples.exe
+        if ($LASTEXITCODE -ne 0) { throw 'CUDA hardware validation failed' }
+    }
+} finally { Pop-Location }
