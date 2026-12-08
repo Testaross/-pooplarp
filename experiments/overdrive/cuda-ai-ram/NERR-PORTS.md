@@ -1,0 +1,2 @@
+# Nerr-inspired rendering ports
+DILIH texture mip coverage and culling-chain port: https://github.com/larpcity/larp/pull/764 (GPL-3.0-or-later; original RicerBoy/DropItLikeItsHot). Adapted culling wait to current budgeted-wait path. Both opt-in: LARP_FILLED_LEVELS=1 and LARP_CULL_FIRST=1. Neither gameplay-validated. Nerr source reference: https://git.gtahub.st/RazoR/larp-src_nerr/commit/60456ef8fcb4df03660fc01b80d5852bcaa5df96. External replacement shader sources not ported.
