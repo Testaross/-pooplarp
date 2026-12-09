@@ -178,10 +178,8 @@ extern "C" __declspec(dllexport) int overdrive_vram_hash(void* queue,const Run* 
         const uint64_t incoming=++s.value,outgoing=++s.value;
         if(FAILED(q->Signal(s.fence.Get(),incoming)))return -1;
         cudaExternalSemaphoreWaitParams wait{};wait.params.fence.value=incoming;
-        if(cudaWaitExternalSemaphoresAsync(&s.semaphore,&wait,1,s.stream)!=cudaSuccess){
-            s.disabled=true;return 0;
-        }
         auto drained=[&](){s.disabled=true;return cudaStreamSynchronize(s.stream)==cudaSuccess?0:-1;};
+        if(cudaWaitExternalSemaphoresAsync(&s.semaphore,&wait,1,s.stream)!=cudaSuccess)return drained();
         // Kernel arguments are captured by the runtime at launch; no shared
         // host descriptor ring or per-submit allocation. Overlapping hash
         // ranges are handled by the Rust caller (deduplicated before batching).

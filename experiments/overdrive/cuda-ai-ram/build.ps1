@@ -12,7 +12,11 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'CUDA compilation failed' }
     & nvcc.exe -std=c++17 -O3 -arch=sm_89 --cudart static -Xcompiler /EHsc --shared live_bounds.cu live_vram.cu -o overdrive_live_cuda.dll
     if ($LASTEXITCODE -ne 0) { throw 'Live CUDA DLL compilation failed' }
+    & nvcc.exe -std=c++17 -O3 -arch=sm_89 --cudart static -Xcompiler /EHsc vram_interop_test.cu live_vram.cu -o vram_interop_test.exe -Xlinker d3d12.lib -Xlinker dxgi.lib
+    if ($LASTEXITCODE -ne 0) { throw 'Shared VRAM test compilation failed' }
     if (!$CompileOnly) {
+        & .\vram_interop_test.exe
+        if ($LASTEXITCODE -ne 0) { throw 'Shared VRAM hardware parity failed' }
         & .\overdrive_examples.exe
         if ($LASTEXITCODE -ne 0) { throw 'CUDA hardware validation failed' }
     }

@@ -819,8 +819,9 @@ fn writer_cap() -> Option<u64> {
         .and_then(|s|s.parse::<u64>().ok()).filter(|&n|n>0).map(|n|n.clamp(16,4096)<<20))
 }
 fn reserve_write(bytes:u64)->bool{
+    let Some(cap)=writer_cap() else{return true};
     let mut b=WRITE_BUDGET.lock().unwrap_or_else(|e|e.into_inner());
-    if let Some(cap)=writer_cap(){
+    {
         if b.0.saturating_add(bytes)>cap || b.1>=1024 {
             let n=WRITE_SKIPPED.fetch_add(1,Relaxed);
             if n==0||n%1024==0 {tracing::warn!(queued_bytes=b.0,skipped=n+1,"overdrive: pipeline cache writer bounded; uncached blobs will be rebuilt later")}
@@ -830,6 +831,7 @@ fn reserve_write(bytes:u64)->bool{
     b.0=b.0.saturating_add(bytes);b.1+=1;true
 }
 fn release_write(bytes:u64){
+    if writer_cap().is_none(){return}
     let mut b=WRITE_BUDGET.lock().unwrap_or_else(|e|e.into_inner());
     b.0=b.0.saturating_sub(bytes);b.1=b.1.saturating_sub(1);
 }

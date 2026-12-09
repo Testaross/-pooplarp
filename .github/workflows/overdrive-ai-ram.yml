@@ -53,4 +53,5 @@ jobs:
             experiments/overdrive/cuda-ai-ram/overdrive_examples.exe
             experiments/overdrive/cuda-ai-ram/overdrive_live_cuda.dll
             experiments/overdrive/cuda-ai-ram/reference_test.exe
+            experiments/overdrive/cuda-ai-ram/vram_interop_test.exe
             experiments/overdrive/cuda-ai-ram/README.md
