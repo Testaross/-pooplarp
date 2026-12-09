@@ -1,0 +1,74 @@
+name: P8 Clean v1.3.0 Windows build
+
+on:
+  push:
+    branches: [overdrive/p8-clean-1.3-sync]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: p8-clean-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Select stable Rust and Windows SDK DXC
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          rustup toolchain install stable --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "RUSTUP_TOOLCHAIN=stable" >> $env:GITHUB_ENV
+          if (-not (Get-Command dxc.exe -ErrorAction SilentlyContinue)) {
+            $sdk = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
+            $dxc = Get-ChildItem $sdk -Recurse -Filter dxc.exe -ErrorAction SilentlyContinue |
+              Where-Object { $_.Directory.Name -eq 'x64' } |
+              Sort-Object FullName -Descending | Select-Object -First 1
+            if (-not $dxc) { throw 'Windows SDK dxc.exe not found' }
+            $dxc.DirectoryName >> $env:GITHUB_PATH
+          }
+      - name: Build release executable with matching PDB
+        shell: pwsh
+        env:
+          CARGO_PROFILE_RELEASE_DEBUG: '2'
+        run: |
+          cargo build --locked --release -p larp
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (!(Test-Path target/release/larp.pdb)) { throw 'Missing matching PDB' }
+      - name: Upload build and replacement shaders
+        uses: actions/upload-artifact@v4
+        with:
+          name: p8-clean-v1.3.0-windows-${{ github.sha }}
+          if-no-files-found: error
+          path: |
+            target/release/larp.exe
+            target/release/larp.pdb
+            target/shader-replace/
+
+      - name: Test workspace (hosted runner, no SM 6.6 GPU)
+        shell: pwsh
+        run: |
+          # Only the seven tests proven to require unavailable SM 6.6 hardware
+          # are excluded here. They remain enabled in normal local cargo test.
+          Write-Host "::warning::Seven SM 6.6 device tests deferred to a compatible GPU; all other failures block the release build."
+          $testArgs = @('--locked', '--workspace', '--')
+          $hardwareTests = @(
+            'emit::buffer_tests::gpu::d16_data_of_integer_views_picked_from_the_heap_keeps_its_bits',
+            'emit::buffer_tests::gpu::normalized_buffer_formats_load_correctly_rounded_quotients',
+            'emit::buffer_tests::gpu::normalized_buffer_formats_load_their_ends_exactly',
+            'emit::buffer_tests::gpu::normalized_codes_truncate_back_to_themselves',
+            'emit::lower::perm::tests::gpu::indexed_read_empty_range_for_unavailable_base_vgpr_returns_zero',
+            'emit::lower::perm::tests::gpu::indexed_read_handles_non_power_of_two_ranges_and_oob',
+            'emit::lower::perm::tests::gpu::perm_b32_constant_and_dynamic_selectors_match_rdna2'
+          )
+          foreach ($test in $hardwareTests) { $testArgs += @('--skip', $test) }
+          cargo test @testArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
