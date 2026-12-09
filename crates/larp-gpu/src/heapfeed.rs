@@ -187,6 +187,8 @@ pub struct Region {
 /// from arena `arena`, `crate::staging::Piece`), to offset `at` of the card
 /// buffer.
 pub(crate) struct Queued {
+    // Global enqueue order across the feed and optional shards.
+    seq: u64,
     pub(crate) buffer: ID3D12Resource,
     pub(crate) offset: u64,
     pub(crate) arena: Option<usize>,
@@ -262,13 +264,18 @@ static WAIT_MTX: Mutex<()> = Mutex::new(());
 static WAIT_CV: Condvar = Condvar::new();
 static WAITERS: AtomicUsize = AtomicUsize::new(0);
 
-struct InFlightGuard(usize);
+struct InFlightGuard(&'static AtomicUsize);
 
 impl InFlightGuard {
     #[inline]
     fn enter(slot: usize) -> Self {
-        IN_FLIGHT[slot].fetch_add(1, Ordering::AcqRel);
-        Self(slot)
+        Self::enter_counter(&IN_FLIGHT[slot])
+    }
+
+    #[inline]
+    fn enter_counter(counter: &'static AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(counter)
     }
 }
 
@@ -277,7 +284,7 @@ impl Drop for InFlightGuard {
     fn drop(&mut self) {
         // `SeqCst` pairs with `WAITERS.fetch_add(1, SeqCst)` in `wait_in_flight`
         // so a waking thread can never miss a sleeping waiter.
-        if IN_FLIGHT[self.0].fetch_sub(1, Ordering::SeqCst) == 1 && WAITERS.load(Ordering::SeqCst) != 0 {
+        if self.0.fetch_sub(1, Ordering::SeqCst) == 1 && WAITERS.load(Ordering::SeqCst) != 0 {
             let _g = WAIT_MTX.lock().unwrap_or_else(|e| e.into_inner());
             WAIT_CV.notify_all();
         }
@@ -290,18 +297,20 @@ impl Drop for InFlightGuard {
 /// threads on Windows and would cause priority-inversion starvation).
 #[inline]
 fn wait_in_flight(slot: usize) {
-    if IN_FLIGHT[slot].load(Ordering::Acquire) == 0 {
+    let busy = || IN_FLIGHT[slot].load(Ordering::SeqCst) != 0
+        || (shards_enabled() && SHARD_WRITING.iter().any(|w| w.0[slot].load(Ordering::SeqCst) != 0));
+    if !busy() {
         return;
     }
     for _ in 0..64 {
         std::hint::spin_loop();
-        if IN_FLIGHT[slot].load(Ordering::Acquire) == 0 {
+        if !busy() {
             return;
         }
     }
     WAITERS.fetch_add(1, Ordering::SeqCst);
     let mut g = WAIT_MTX.lock().unwrap_or_else(|e| e.into_inner());
-    while IN_FLIGHT[slot].load(Ordering::SeqCst) != 0 {
+    while busy() {
         g = WAIT_CV.wait(g).unwrap_or_else(|e| e.into_inner());
     }
     drop(g);
@@ -331,10 +340,19 @@ fn feed() -> std::sync::MutexGuard<'static, Feed> {
 }
 
 pub(crate) fn trim_uploads(finished: u64, now: u64) {
-    let released = match FEED.try_lock() {
+    let mut released = match FEED.try_lock() {
         Ok(mut feed) => feed.staging.trim(finished, now),
-        Err(_) => return,
+        Err(_) => Vec::new(),
     };
+    if shards_enabled() {
+        for shard in &SHARDS {
+            let more = match shard.try_lock() {
+                Ok(mut s) => s.staging.trim(finished, now),
+                Err(_) => Vec::new(),
+            };
+            released.extend(more);
+        }
+    }
     if !released.is_empty() {
         tracing::debug!(arenas = released.len(), "fed graphics heap: released idle upload arenas");
     }
@@ -410,12 +428,12 @@ impl Feed {
             // SAFETY: `data` is mapped upload memory of `to - from` bytes,
             // apart from the model.
             unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, to - from) };
-            self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len, inplace: false });
+            self.queued.push(Queued { seq: next_seq(), buffer, offset, arena, at: (from - start) as u64, len, inplace: false });
             QUEUED.store(true, Ordering::Release);
             return Ok(());
         }
         take(from, data, to - from);
-        self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len, inplace: false });
+        self.queued.push(Queued { seq: next_seq(), buffer, offset, arena, at: (from - start) as u64, len, inplace: false });
         QUEUED.store(true, Ordering::Release);
         Ok(())
     }
@@ -426,7 +444,7 @@ impl Feed {
     fn queue_deferred(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<*mut u8, Want> {
         let len = (to - from) as u64;
         let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
-        self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len, inplace: false });
+        self.queued.push(Queued { seq: next_seq(), buffer, offset, arena, at: (from - start) as u64, len, inplace: false });
         QUEUED.store(true, Ordering::Release);
         Ok(data)
     }
@@ -441,7 +459,7 @@ impl Feed {
         }
         for s in sources.iter().filter(|s| s.at < to && s.at + s.len as usize > from) {
             let (lo, hi) = (from.max(s.at), to.min(s.at + s.len as usize));
-            self.queued.push(Queued {
+            self.queued.push(Queued { seq: next_seq(),
                 buffer: s.buffer.clone(),
                 offset: s.offset + (lo - s.at) as u64,
                 arena: None,
@@ -452,6 +470,185 @@ impl Feed {
         }
         QUEUED.store(true, Ordering::Release);
         crate::inplace::counted_in_place((to - from) as u64);
+    }
+}
+
+// Eight-way feed based on PR #3859, ported to P8's existing epoch/drain
+ // protocol and staging ownership. No coalescing of staging pieces: P8's
+ // staging accounting takes one reservation per queued copy.
+const SHARD_COUNT: usize = 8;
+static SHARD_EPOCH: AtomicUsize = AtomicUsize::new(0);
+static SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[repr(align(128))]
+struct ShardWriting([AtomicUsize; 2]);
+static SHARD_WRITING: [ShardWriting; SHARD_COUNT] =
+    [const { ShardWriting([const { AtomicUsize::new(0) }; 2]) }; SHARD_COUNT];
+
+struct Shard {
+    staging: Staging,
+    queued: Vec<Queued>,
+    cards_own: Vec<(usize, usize)>,
+    counts: [u64; 2 * EVENTS + 6],
+}
+
+static SHARDS: [Mutex<Shard>; SHARD_COUNT] = [const {
+    Mutex::new(Shard {
+        staging: Staging::new("sharded fed graphics heap", uploads_made),
+        queued: Vec::new(),
+        cards_own: Vec::new(),
+        counts: [0; 2 * EVENTS + 6],
+    })
+}; SHARD_COUNT];
+
+fn shards_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_HEAP_SHARDS"))
+}
+
+#[inline]
+fn next_seq() -> u64 {
+    if shards_enabled() { SEQ.fetch_add(1, Ordering::Relaxed) } else { 0 }
+}
+
+fn my_shard() -> usize {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    thread_local! {
+        static MINE: usize = NEXT.fetch_add(1, Ordering::Relaxed) % SHARD_COUNT;
+    }
+    MINE.with(|i| *i)
+}
+
+/// All enqueue metadata and its epoch are reserved while the shard is held;
+/// copies happen outside the shard lock with the same RAII completion guard
+/// used by the legacy feed. A retry recomputes ownership under the lock.
+fn written_sharded(start: usize, stop: usize, address: usize, end: usize, event: Event) {
+    let mut at = address.max(start);
+    let to = end.min(stop);
+    let index = my_shard();
+    let mut made: Option<Made> = None;
+    let mut refused = false;
+    while at < to {
+        let result = {
+            let mut shard = SHARDS[index].lock().unwrap_or_else(|e| e.into_inner());
+            let mut range = None;
+            for_each_outside(at, to, &shard.cards_own, |a, b| {
+                range = Some((a, b));
+                false
+            });
+            let skipped = range.map_or(to, |(a, _)| a) - at;
+            if skipped != 0 {
+                if !refused {
+                    shard.counts[REFUSED] += 1;
+                    refused = true;
+                }
+                shard.counts[REFUSED + 1] += skipped as u64;
+            }
+            let Some((a, b)) = range else { return };
+            at = a;
+            match shard.staging.cut_from((b - a) as u64, &mut made) {
+                Ok(Piece { buffer, offset, data, arena }) => {
+                    let slot = SHARD_EPOCH.load(Ordering::Relaxed) & 1;
+                    let guard = InFlightGuard::enter_counter(&SHARD_WRITING[index].0[slot]);
+                    let seq = next_seq();
+                    shard.queued.push(Queued { seq, buffer, offset, arena, at: (a - start) as u64, len: (b - a) as u64, inplace: false });
+                    shard.counts[2 * event as usize] += 1;
+                    shard.counts[2 * event as usize + 1] += (b - a) as u64;
+                    if !QUEUED.load(Ordering::Relaxed) {
+                        QUEUED.store(true, Ordering::Release);
+                    }
+                    Ok((a, b, data, guard))
+                }
+                Err(want) => Err(want),
+            }
+        };
+        drop(made.take());
+        match result {
+            Ok((a, b, data, guard)) => {
+                take(a, data, b - a);
+                drop(guard);
+                at = b;
+            }
+            Err(want) => match want.make() {
+                Some(m) => made = Some(m),
+                None => {
+                    no_upload_memory();
+                    return;
+                }
+            },
+        }
+    }
+}
+
+fn order_sharded<T>(queue: &mut [T], seq: impl Fn(&T) -> u64) {
+    queue.sort_unstable_by_key(seq);
+}
+
+/// FEED is held by the caller, then every shard is locked in index order.
+/// No writer can reserve a piece between draining its queue and moving the
+/// epoch. The drain caller waits for the old epoch before exposing its data.
+fn drain_feed(feed: &mut Feed, number: u64) -> (Vec<Queued>, Option<usize>) {
+    let mut held: Vec<_> = if shards_enabled() {
+        SHARDS.iter().map(|s| s.lock().unwrap_or_else(|e| e.into_inner())).collect()
+    } else {
+        Vec::new()
+    };
+    QUEUED.store(false, Ordering::Release);
+    let mut queued = std::mem::take(&mut feed.queued);
+    for q in &queued {
+        feed.staging.taken(q.arena, number);
+    }
+    for shard in &mut held {
+        let q = std::mem::take(&mut shard.queued);
+        for copy in &q {
+            shard.staging.taken(copy.arena, number);
+        }
+        queued.extend(q);
+    }
+    let slot = if queued.is_empty() {
+        None
+    } else {
+        let slot = feed.epoch & 1;
+        feed.epoch ^= 1;
+        SHARD_EPOCH.store(feed.epoch, Ordering::Relaxed);
+        Some(slot)
+    };
+    drop(held);
+    if shards_enabled() {
+        order_sharded(&mut queued, |q| q.seq);
+    }
+    (queued, slot)
+}
+
+#[cfg(test)]
+mod p3859_shard_tests {
+    use super::*;
+
+    #[test]
+    fn interleaved_shards_keep_overlapping_write_order() {
+        let mut writes = vec![(1u64, 0usize, 4usize, 1u8), (4, 0, 1, 4), (2, 1, 3, 2), (3, 2, 4, 3)];
+        order_sharded(&mut writes, |w| w.0);
+        let mut bytes = [0u8; 4];
+        for (_, a, b, value) in writes {
+            bytes[a..b].fill(value);
+        }
+        assert_eq!(bytes, [4, 2, 3, 3]);
+    }
+
+    #[test]
+    fn writer_counter_is_released_by_guard_on_every_exit() {
+        static TEST: AtomicUsize = AtomicUsize::new(0);
+        {
+            let _guard = InFlightGuard::enter_counter(&TEST);
+            assert_eq!(TEST.load(Ordering::Acquire), 1);
+        }
+        assert_eq!(TEST.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn shard_counters_are_cache_line_isolated() {
+        assert!(std::mem::size_of::<ShardWriting>() >= 128);
+        assert_eq!(std::mem::align_of::<ShardWriting>(), 128);
     }
 }
 
@@ -621,6 +818,15 @@ pub fn written(address: usize, len: usize, event: Event) {
     // Outside the heap, once its range is known: no lock.
     let (start, stop) = (RANGE[0].load(Ordering::Acquire) as usize, RANGE[1].load(Ordering::Acquire) as usize);
     if stop != 0 && (address >= stop || end <= start) {
+        return;
+    }
+    // Shards remain opt-in and use the legacy path for in-place or model-checking runs.
+    #[cfg(feature = "diagnostics")]
+    let model_check = check_on();
+    #[cfg(not(feature = "diagnostics"))]
+    let model_check = false;
+    if shards_enabled() && stop != 0 && !model_check && !crate::inplace::on() {
+        written_sharded(start, stop, address, end, event);
         return;
     }
     // `LARP_INPLACE=1`: resolve placed section buffers for cache write-backs
@@ -817,7 +1023,16 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
             _ => joined.push((a, b)),
         }
     }
-    feed().cards_own = joined;
+    let mut feed = feed();
+    if shards_enabled() {
+        // Same lock order as drain_feed. Ownership changes are published to
+        // all shard queues before the legacy feed is unlocked.
+        let mut held: Vec<_> = SHARDS.iter().map(|s| s.lock().unwrap_or_else(|e| e.into_inner())).collect();
+        for shard in &mut held {
+            shard.cards_own.clone_from(&joined);
+        }
+    }
+    feed.cards_own = joined;
 }
 
 /// The heap's named parts are now `named` (the title's frame heaps' buffers
@@ -1708,7 +1923,17 @@ pub(crate) fn report(frames: f64) {
 /// queue was sent, and the submissions put behind it: `crate::host`
 /// `copy_line`.)
 pub(crate) fn line(frames: f64) {
-    let c: [u64; 2 * EVENTS + 6] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
+    let mut c: [u64; 2 * EVENTS + 6] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
+    if shards_enabled() {
+        for shard in &SHARDS {
+            // A profiling line must not block a title thread on a busy shard.
+            if let Ok(mut s) = shard.try_lock() {
+                for (total, local) in c.iter_mut().zip(s.counts.iter_mut()) {
+                    *total += std::mem::take(local);
+                }
+            }
+        }
+    }
     if !made() {
         return;
     }
@@ -1843,20 +2068,9 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
     let _drain = DRAIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (queued, buffer, wait_slot) = {
         let mut feed = feed();
-        QUEUED.store(false, Ordering::Release);
-        let queued = std::mem::take(&mut feed.queued);
-        let wait_slot = if !queued.is_empty() {
-            let slot = feed.epoch & 1;
-            feed.epoch ^= 1;
-            Some(slot)
-        } else {
-            None
-        };
-        for q in &queued {
-            feed.staging.taken(q.arena, number);
-        }
-        let heap = feed.heap.as_ref()?;
-        (queued, heap.shadow.buffer.clone(), wait_slot)
+        let buffer = feed.heap.as_ref()?.shadow.buffer.clone();
+        let (queued, wait_slot) = drain_feed(&mut feed, number);
+        (queued, buffer, wait_slot)
     };
     if let Some(slot) = wait_slot {
         wait_in_flight(slot);
@@ -1876,34 +2090,7 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
 /// pieces taken by `number`. The submission's queue goes behind them where
 /// its lists are sent (`Host::behind_copies`).
 pub(crate) fn send(host: &crate::host::Host, number: u64) {
-    let _drain = DRAIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let (queued, buffer, wait_slot) = {
-        let mut feed = feed();
-        QUEUED.store(false, Ordering::Release);
-        let queued = std::mem::take(&mut feed.queued);
-        let wait_slot = if !queued.is_empty() {
-            let slot = feed.epoch & 1;
-            feed.epoch ^= 1;
-            Some(slot)
-        } else {
-            None
-        };
-        for q in &queued {
-            feed.staging.taken(q.arena, number);
-        }
-        let Some(heap) = &feed.heap else { return };
-        (queued, heap.shadow.buffer.clone(), wait_slot)
-    };
-    if let Some(slot) = wait_slot {
-        wait_in_flight(slot);
-    }
-    drop(_drain);
-    if queued.is_empty() {
-        return;
-    }
-    if crate::cardzones::times() {
-        lie(&queued);
-    }
+    let Some((queued, buffer)) = take_for_send(number) else { return };
     let copies: Vec<CopyUp> = queued
         .iter()
         .map(|q| CopyUp {
