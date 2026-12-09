@@ -1990,191 +1990,6 @@ static SUBMISSION_US: [std::sync::atomic::AtomicU64; 2] =
 static COPY_BACK: [std::sync::atomic::AtomicU64; 2] =
     [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
 
-/// The card's clock, for the frame line of every run, in microseconds since
-/// the last one: how long the card had nothing of ours queued on either
-/// host queue; how much of that while the thread that holds the submission
-/// lock was working (the card idle behind us: preparing and copying back
-/// are done with the card standing); how long that thread stood waiting for
-/// the card; how long both host queues had something of ours to run with
-/// neither standing at a wait for the other (the card could run both); and
-/// per queue how long it stood at a wait for the other ([`card_clock_held`]).
-///
-/// Every send of lists to a queue is followed by a signal on a fence of the
-/// clock's own for that queue ([`Host::card_sent`]). A thread of the clock
-/// per queue waits for the newest signal on it and notes the moment the
-/// card reached it with nothing newer sent; the next send to that queue
-/// ends that queue's idle stretch.
-static CARD_CLOCK_US: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
-
-/// Of the thread that holds the submission lock: the microseconds it has
-/// worked so far (preparing, copying back; not its waits for the card), and
-/// since when it works now ([`now_us`] plus one; 0: it does not).
-static WORKING: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
-
-/// The thread that holds the submission lock starts (`on`) or stops
-/// working; whether it worked until now.
-fn working(on: bool) -> bool {
-    let now = now_us() + 1;
-    let since = WORKING[1].swap(if on { now } else { 0 }, Ordering::Relaxed);
-    if since != 0 {
-        WORKING[0].fetch_add(now.saturating_sub(since), Ordering::Relaxed);
-    }
-    since != 0
-}
-
-/// [`WORKING`] as of now: microseconds worked so far.
-fn worked() -> u64 {
-    let since = WORKING[1].load(Ordering::Relaxed);
-    let now = if since != 0 { (now_us() + 1).saturating_sub(since) } else { 0 };
-    WORKING[0].load(Ordering::Relaxed) + now
-}
-
-/// The thread that holds the submission lock stood waiting for the card
-/// from `since` until now ([`CARD_CLOCK_US`]).
-fn stood(since: std::time::Instant) {
-    CARD_CLOCK_US[2].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
-}
-
-/// What [`CARD_CLOCK_US`] is measured with.
-struct CardClock {
-    /// A fence per host queue.
-    fences: [ID3D12Fence; 2],
-    /// The host's own fence per host queue ([`Host::fences`]), which a
-    /// queue's wait for the other names.
-    host: [ID3D12Fence; 2],
-    state: Mutex<ClockState>,
-    /// Per queue: a signal was sent.
-    sent: [std::sync::Condvar; 2],
-    /// Per queue: a wait for the other queue was put on it.
-    waits: [std::sync::Condvar; 2],
-}
-
-/// [`CardClock`]'s state.
-struct ClockState {
-    /// Signals sent so far on each queue's fence.
-    sent: [u64; 2],
-    /// Per queue, since when the card has reached its last signal (`None`
-    /// while something sent to it is not run).
-    idle: [Option<std::time::Instant>; 2],
-    /// While both are idle: since when, and what [`worked`] said then.
-    none: Option<(std::time::Instant, u64)>,
-    /// Per queue, the waits for the other queue put on it and not yet
-    /// watched, oldest first: the signals sent on its fence before the
-    /// wait, and the value of the other queue's host fence it waits for.
-    waits: [std::collections::VecDeque<(u64, u64)>; 2],
-    /// Per queue, while it stands at a wait for the other queue (what was
-    /// sent to it before the wait has run, the other has not reached the
-    /// wait's value): since when.
-    held: [Option<std::time::Instant>; 2],
-    /// While both have something sent and not run and neither stands at a
-    /// wait for the other: since when.
-    both: Option<std::time::Instant>,
-}
-
-/// After a change of a queue's idle or held time: starts or ends the
-/// stretch in which both queues run something ([`ClockState::both`]).
-fn clock_both(state: &mut ClockState) {
-    let on = (0..2).all(|q| state.idle[q].is_none() && state.held[q].is_none());
-    if on {
-        state.both.get_or_insert_with(std::time::Instant::now);
-    } else if let Some(since) = state.both.take() {
-        CARD_CLOCK_US[3].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
-    }
-}
-
-/// The clock's second thread for host queue `queue`: for each wait for the
-/// other queue put on it, in order, notes from when the queue stands at
-/// the wait (what was sent before it has run) until the other queue has
-/// reached the wait's value.
-fn card_clock_held(clock: &'static CardClock, queue: usize) {
-    // SAFETY: a plain event of our own.
-    let Ok(event) = (unsafe { CreateEventW(None, false, false, None) }) else {
-        return;
-    };
-    let reached = |fence: &ID3D12Fence, value: u64| {
-        // SAFETY: a plain query; the fence and this thread's event.
-        unsafe {
-            if fence.GetCompletedValue() < value && fence.SetEventOnCompletion(value, event).is_ok() {
-                WaitForSingleObject(event, INFINITE);
-            }
-        }
-    };
-    let other = crate::queues::other(queue);
-    loop {
-        let (before, value) = {
-            let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
-            let _noted = crate::stall::doing(crate::stall::Doing::Idle, 0);
-            loop {
-                if let Some(wait) = state.waits[queue].pop_front() {
-                    break wait;
-                }
-                state = clock.waits[queue].wait(state).unwrap_or_else(|e| e.into_inner());
-            }
-        };
-        reached(&clock.fences[queue], before);
-        // SAFETY: a plain query.
-        if unsafe { clock.host[other].GetCompletedValue() } >= value {
-            continue;
-        }
-        {
-            let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.held[queue] = Some(std::time::Instant::now());
-            clock_both(&mut state);
-        }
-        reached(&clock.host[other], value);
-        let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(since) = state.held[queue].take() {
-            CARD_CLOCK_US[4 + queue].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
-        }
-        clock_both(&mut state);
-    }
-}
-
-// SAFETY: fences (free-threaded) behind a lock.
-unsafe impl Send for CardClock {}
-// SAFETY: as above.
-unsafe impl Sync for CardClock {}
-
-/// The clock's thread for host queue `queue`: waits for the newest signal
-/// sent to it and notes when the card got there with nothing newer behind
-/// it.
-fn card_clock_watch(clock: &'static CardClock, queue: usize) {
-    // SAFETY: a plain event of our own.
-    let Ok(event) = (unsafe { CreateEventW(None, false, false, None) }) else {
-        tracing::warn!("card's clock: no event to wait on; its idle times stay 0");
-        return;
-    };
-    CARD_CLOCK_WATCHED[queue].store(true, Ordering::Relaxed);
-    let other = crate::queues::other(queue);
-    let mut seen = 0;
-    loop {
-        let target = {
-            let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
-            let _noted = crate::stall::doing(crate::stall::Doing::Idle, 0);
-            while state.sent[queue] == seen {
-                state = clock.sent[queue].wait(state).unwrap_or_else(|e| e.into_inner());
-            }
-            state.sent[queue]
-        };
-        // SAFETY: the clock's fence and this thread's event.
-        unsafe {
-            if clock.fences[queue].SetEventOnCompletion(target, event).is_ok() {
-                WaitForSingleObject(event, INFINITE);
-            }
-        }
-        seen = target;
-        let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.sent[queue] == target && state.idle[queue].is_none() {
-            let now = std::time::Instant::now();
-            state.idle[queue] = Some(now);
-            clock_both(&mut state);
-            if state.idle[other].is_some() {
-                state.none = Some((now, worked()));
-            }
-        }
-    }
-}
-
 /// Presents sent ahead ([`late`]), since the last frame-rate line: how many
 /// earlier ones the card had not finished at each, how long the swap
 /// chain's `Present` took, and how long after that call the present's own
@@ -2251,37 +2066,6 @@ fn presents_ahead_line() {
     (p.presents, p.air, p.call, p.land) = (0, (0, 0), (0, 0), (0, 0, 0));
 }
 
-/// Whether the clock's thread for each host queue watches it
-/// ([`card_clock_watch`]), which is what counts the idle time in
-/// [`CARD_CLOCK_US`]. The threads say so themselves: that the clock was made
-/// does not say that both started and got their event. Until both watch
-/// (before the first send, or for the whole run where one could not), the
-/// idle time stays 0, which is not a card that was never idle.
-static CARD_CLOCK_WATCHED: [std::sync::atomic::AtomicBool; 2] =
-    [const { std::sync::atomic::AtomicBool::new(false) }; 2];
-
-/// For the frame-rate line: [`CARD_CLOCK_US`] per frame, `ms` being the
-/// frame's time. Returns the card's busy share by this count, in percent;
-/// `None`, with no line, while the clock's threads do not watch both queues
-/// ([`CARD_CLOCK_WATCHED`]).
-fn card_clock_line(frames: f64, ms: f64) -> Option<f64> {
-    let [idle, behind, stood, both, graphics, compute] =
-        CARD_CLOCK_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
-    if !CARD_CLOCK_WATCHED.iter().all(|w| w.load(Ordering::Relaxed)) {
-        return None;
-    }
-    let busy = if ms > 0.0 { (100.0 * (1.0 - idle / ms)).clamp(0.0, 100.0) } else { 0.0 };
-    tracing::debug!(
-        "the card's clock per frame: nothing of ours queued {idle:.1} ms (the card about {:.0}% busy by this count), \
-         {behind:.1} ms of that while the submitting thread was working (the card idle behind us), the rest while the title \
-         had not submitted; the submitting thread stood waiting for the card {stood:.1} ms; both host queues had \
-         something of ours to run, neither standing at a wait for the other, {both:.1} ms; standing at a wait for \
-         the other queue: the graphics queue {graphics:.1} ms, the compute queue {compute:.1} ms",
-        busy
-    );
-    Some(busy)
-}
-
 /// The line after the frame line, indented as its continuation: the
 /// card's memory as the system counts it for this process
 /// ([`Host::video_memory_groups`]), in the words of the memory account's
@@ -2297,7 +2081,7 @@ fn card_memory_line([own, shared]: [[u64; 4]; 2]) -> String {
     )
 }
 
-/// The frame line's words for the card's busy share ([`card_clock_line`]).
+/// The frame line's words for GPU busy share (unavailable without telemetry).
 fn busy_text(busy: Option<f64>) -> String {
     match busy {
         Some(busy) => format!("the card about {busy:.0}% busy"),
@@ -7388,7 +7172,6 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     if line.line.iter().any(|item| matches!(item, Late::Run(f) if f.queue == crate::queues::COMPUTE)) {
         crate::queues::settled();
     }
-    let was_working = working(false);
     let zone = crate::submitzones::within(crate::submitzones::Kind::Landings);
     let waiting = std::time::Instant::now();
     let noted = crate::stall::doing(crate::stall::Doing::LineWait, why as u64);
@@ -7400,8 +7183,6 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     drop(line);
     drop(trace_wait);
     drop(zone);
-    stood(waiting);
-    working(was_working);
     let us = waiting.elapsed().as_micros() as u64;
     LATE_STATS[12].fetch_add(us, Ordering::Relaxed);
     LATE_WAITED[why.min(10)].fetch_add(us, Ordering::Relaxed);
@@ -8158,52 +7939,6 @@ impl Host {
         }
     }
 
-    /// The card's clock ([`CARD_CLOCK_US`]), made at the first send.
-    fn card_clock(&self) -> Option<&'static CardClock> {
-        // Optional P5 fast path: the clock's fences and four workers are telemetry,
-        // not execution dependencies. Keep enabled by default for A/B measurements.
-        static ENABLED: OnceLock<bool> = OnceLock::new();
-        if !*ENABLED.get_or_init(|| !std::env::var_os("LARP_OVERDRIVE_CARD_CLOCK").is_some_and(|v| v == "0")) {
-            return None;
-        }
-        static CLOCK: OnceLock<Option<CardClock>> = OnceLock::new();
-        static WATCH: std::sync::Once = std::sync::Once::new();
-        let clock = CLOCK
-            .get_or_init(|| {
-                // SAFETY: plain fences on our device.
-                let fence = || unsafe { self.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.ok();
-                let now = std::time::Instant::now();
-                Some(CardClock {
-                    fences: [fence()?, fence()?],
-                    host: self.fences.clone(),
-                    state: Mutex::new(ClockState {
-                        sent: [0; 2],
-                        idle: [Some(now); 2],
-                        none: None,
-                        waits: Default::default(),
-                        held: [None; 2],
-                        both: None,
-                    }),
-                    sent: [std::sync::Condvar::new(), std::sync::Condvar::new()],
-                    waits: [std::sync::Condvar::new(), std::sync::Condvar::new()],
-                })
-            })
-            .as_ref()?;
-        WATCH.call_once(|| {
-            for queue in [crate::queues::GRAPHICS, crate::queues::COMPUTE] {
-                let name = format!("larp-card-clock-{}", crate::queues::name(queue));
-                if let Err(e) = std::thread::Builder::new().name(name).spawn(move || card_clock_watch(clock, queue)) {
-                    tracing::warn!(error = %e, "card's clock: no thread; its idle times stay 0");
-                }
-                let name = format!("larp-card-clock-{}-held", crate::queues::name(queue));
-                if let Err(e) = std::thread::Builder::new().name(name).spawn(move || card_clock_held(clock, queue)) {
-                    tracing::warn!(error = %e, "card's clock: no thread; its held times stay 0");
-                }
-            }
-        });
-        Some(clock)
-    }
-
     /// A list for the sends ahead of a submission ([`Host::small_send`]
     /// and the others), open on one of this thread's allocators: one whose
     /// submission has finished, or a new one. [`keep_small`] keeps it once
@@ -8403,7 +8138,6 @@ impl Host {
         if let Err(e) = sent {
             fail(format_args!("readback objects' bytes could not be sent up ({e})"));
         }
-        self.card_sent(crate::queues::GRAPHICS);
         let mut held: Vec<std::sync::Arc<crate::shadow::Shadow>> = Vec::with_capacity(owned.len());
         let mut retired_up: Vec<ID3D12Resource> = Vec::new();
         let mut retired_bytes: usize = 0;
@@ -8481,7 +8215,6 @@ impl Host {
         if let Err(e) = sent {
             fail(format_args!("readback objects' bytes could not be sent up ({e})"));
         }
-        self.card_sent(crate::queues::GRAPHICS);
         let mut held: Vec<std::sync::Arc<crate::shadow::Shadow>> = Vec::new();
         for send in owned {
             // Until this submission has finished (it is counted started);
@@ -8873,7 +8606,6 @@ impl Host {
                 h.set_sent(number);
             }
             keep_small(number, (lease, list), Vec::new());
-            self.card_sent(crate::queues::GRAPHICS);
         }
         // Until this submission has finished (it is counted started).
         for upload in drained.uploads {
@@ -9034,7 +8766,6 @@ impl Host {
             crate::mips::sent(*handle);
         }
         keep_small(number, (lease, list), Vec::new());
-        self.card_sent(crate::queues::GRAPHICS);
         // Until this submission has finished (it is counted started).
         for buffer in buffers {
             retire(buffer);
@@ -9114,36 +8845,11 @@ impl Host {
             fail(format_args!("the texture events' uploads into texture objects could not be sent ({e})"));
         }
         keep_small(number, (lease, list), Vec::new());
-        self.card_sent(crate::queues::GRAPHICS);
         // Until this submission has finished (it is counted started).
         for u in uploads {
             retire(u.buffer);
             retire(u.host);
         }
-    }
-
-    /// Lists of ours just went to host queue `queue`: the clock's signal
-    /// goes behind them, and that queue's idle stretch, if one was under
-    /// way, ends here, with the card's if the other queue was idle too
-    /// ([`CARD_CLOCK_US`]).
-    fn card_sent(&self, queue: usize) {
-        let Some(clock) = self.card_clock() else {
-            return;
-        };
-        let _host = crate::submitzones::within(crate::submitzones::Kind::Host);
-        let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.sent[queue] += 1;
-        // SAFETY: our queue and the clock's fence.
-        let _ = unsafe { self.queues[queue].Signal(&clock.fences[queue], state.sent[queue]) };
-        if state.idle[queue].take().is_some() {
-            if let Some((since, worked_then)) = state.none.take() {
-                CARD_CLOCK_US[0].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
-                CARD_CLOCK_US[1].fetch_add(worked().saturating_sub(worked_then), Ordering::Relaxed);
-            }
-            clock_both(&mut state);
-        }
-        drop(state);
-        clock.sent[queue].notify_one();
     }
 
     /// Whether the host has what copies in the card's memory need (three
@@ -9526,7 +9232,6 @@ impl Host {
             if let Err(e) = recorded {
                 fail(format_args!("host copies in the card's memory could not be brought up to date ({e})"));
             }
-            self.card_sent(crate::queues::GRAPHICS);
             used.push((false, sync));
             if let Some(runs) = cuda_runs {
                 // The upload list is on the graphics queue. Its writes are
@@ -9557,7 +9262,6 @@ impl Host {
                         })()
                     };
                     if let Err(e)=ran{fail(format_args!("CUDA prehash fallback: {e}"))}
-                    self.card_sent(crate::queues::GRAPHICS);
                     used.push((false,fallback));
                 } else {
                     fail(format_args!("CUDA prehash could not establish safe GPU retirement"));
@@ -9599,7 +9303,6 @@ impl Host {
             if let Err(e) = recorded {
                 fail(format_args!("copies between host copies on the card could not be sent ({e})"));
             }
-            self.card_sent(crate::queues::GRAPHICS);
             used.push((false, sync));
         }
         // The copies' buffers live until the flight lands.
@@ -9808,7 +9511,7 @@ impl Host {
     /// behind everything sent to it so far, with a list, a fence and an
     /// event of the layer's own (one such read at a time), and waits for it:
     /// the buffer's bytes. The layer's fences and submission numbers are
-    /// not touched; the card's clock hears of the list as of any of ours.
+    /// not touched.
     /// For `crate::mips::level_image`, on the thread that asks.
     pub(crate) fn read_now(
         &self,
@@ -9864,7 +9567,6 @@ impl Host {
                 let graphics = &self.queues[crate::queues::GRAPHICS];
                 graphics.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>()?)]);
                 graphics.Signal(fence, sent)?;
-                self.card_sent(crate::queues::GRAPHICS);
                 fence.SetEventOnCompletion(sent, event)?;
                 let _waiting = larp_tracy::zone!("wait: the card (a level read back)");
                 wait_card(event, "a mip level read back", crate::queues::GRAPHICS, sent, Some(total as u64));
@@ -10054,7 +9756,6 @@ impl Host {
                 }
                 let after = *order;
                 drop(order);
-                self.card_sent(crate::queues::GRAPHICS);
                 fence.SetEventOnCompletion(sent, event)?;
                 let waiting = larp_tracy::zone!("wait: the card (card copies fetched)");
                 wait_card(event, "the relay's fetch", crate::queues::GRAPHICS, sent, None);
@@ -10493,13 +10194,9 @@ impl Host {
                     }
                     list.Close()?;
                     self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
-                    self.card_sent(crate::queues::GRAPHICS);
                     let value = self.signal(submitted, crate::queues::GRAPHICS)?;
                     self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)?;
-                    let was_working = working(false);
                     wait_card(self.event, "a submission waited for at once", crate::queues::GRAPHICS, value, None);
-                    stood(waiting);
-                    working(was_working);
                     Ok(())
                 })()
             };
@@ -10564,15 +10261,6 @@ impl Host {
         crate::overdrive_trace::queue_wait("other", queue, value, why as u64);
         crate::queues::waited(queue, why);
         crate::cardzones::behind(queue, crate::cardzones::WAIT_OTHER);
-        // For the card's clock: the queue stands at this wait once what
-        // was sent to it so far has run, until the other reaches `value`.
-        if let Some(clock) = self.card_clock() {
-            let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
-            let before = state.sent[queue];
-            state.waits[queue].push_back((before, value));
-            drop(state);
-            clock.waits[queue].notify_one();
-        }
         true
     }
 
@@ -10998,8 +10686,7 @@ impl Host {
     /// the card has not run it: a wait on the relay's own fence. Called
     /// with [`QUEUE_ORDER`] held up to the lists' `ExecuteCommandLists`, so
     /// that a fetch is either behind them (it waits for every compute flight
-    /// sent before it) or ahead of them. (Not in the card's clock's waits:
-    /// the compute queue counts as running while it stands there.)
+    /// sent before it) or ahead of them.
     fn behind_fetch(&self) {
         let mark = {
             let mut mark = RELAY_FETCH.lock().unwrap_or_else(|e| e.into_inner());
@@ -11120,7 +10807,6 @@ impl Host {
             self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
             self.queues[crate::queues::GRAPHICS].Signal(fence, value)?;
         }
-        self.card_sent(crate::queues::GRAPHICS);
         Ok(())
     }
 
@@ -11136,7 +10822,6 @@ impl Host {
         self.sweep(true);
         let active = enter_submit_guard();
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
-        let was_working = working(true);
         submitting(1, 1);
         let number = active.advance_started();
         crate::queues::submitted(crate::queues::GRAPHICS);
@@ -11152,7 +10837,6 @@ impl Host {
         let fence = crate::submitzones::host(|| {
             self.send_lists(&mut submitted, crate::queues::GRAPHICS, &[list.list.cast().ok()])
         });
-        self.card_sent(crate::queues::GRAPHICS);
         let fence = match fence {
             Ok(fence) => fence,
             Err(e) => fail(format_args!("the present's copy could not be sent and followed by a signal ({e})")),
@@ -11160,7 +10844,6 @@ impl Host {
         let layers = crate::cardzones::layers_sent(1, crate::queues::GRAPHICS);
         let sent_at = crate::cardzones::sent_at();
         submitting(0, 0);
-        working(was_working);
         {
             let mut line = line();
             line.lists += 1;
@@ -11263,7 +10946,6 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         let locked = std::time::Instant::now();
         crate::submitzones::to(crate::submitzones::Place::Plan);
-        let was_working = working(true);
         submitting(1, runs.len());
         // Flights in the air ([`late`]): a submission that is waited for
         // settles them first, one sent ahead only if preparing it reads
@@ -11705,7 +11387,6 @@ impl Host {
                 self.behind_copies(queue);
                 self.send_groups(&mut submitted, queue, &lists, &ends)
             });
-            self.card_sent(queue);
             crate::submitzones::to(crate::submitzones::Place::After);
             let (marks, fence) = match signalled {
                 Ok(sent) => sent,
@@ -11759,7 +11440,6 @@ impl Host {
                 layers: crate::cardzones::layers_sent(runs.len(), queue),
                 sent_at: crate::cardzones::sent_at(),
             };
-            working(was_working);
             return Some((submitted, sent));
         }
         // Diagnostics: each list on its own, timed (`LARP_GPU_TIMING`).
@@ -11786,12 +11466,10 @@ impl Host {
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
                 let waited = self.send_lists(&mut submitted, crate::queues::GRAPHICS, group).and_then(|value| {
-                    self.card_sent(crate::queues::GRAPHICS);
                     self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)
                 });
                 match waited {
                     Ok(()) => {
-                        working(false);
                         #[cfg(feature = "diagnostics")]
                         let _waiting = crate::submitzones::within(crate::submitzones::Kind::Landings);
                         // A submission the card has not finished in 5 s is
@@ -11821,8 +11499,6 @@ impl Host {
                             let _waiting = crate::submitzones::within(crate::submitzones::Kind::Landings);
                             WaitForSingleObject(self.event, INFINITE);
                         }
-                        stood(started);
-                        working(true);
                     }
                     // Not sent, or sent and not waited for: what follows
                     // counts this submission finished, and what it retired
@@ -11957,7 +11633,6 @@ impl Host {
         // submission is done.
         drop(submitted);
         bury(this_submission);
-        working(was_working);
         None
     }
 
@@ -15280,7 +14955,8 @@ impl Meter {
         crate::skinstat::line(frames);
         #[cfg(feature = "diagnostics")]
         crate::nullviews::line(frames);
-        let busy = card_clock_line(frames, ms);
+        // GPU utilization telemetry is not collected on this source revision.
+        let busy = None;
         self.headline.add(
             elapsed.as_secs_f64(),
             frames,
@@ -15744,7 +15420,7 @@ mod meter_tests {
     /// Runs `body` as the only test of a process of its own: the test
     /// binary started again for the test `name` of this module, so that no
     /// other test, on a device machine ones that make host objects, send
-    /// lists and take the card's clock, bumps the process-wide counters a
+    /// lists, bumps the process-wide counters a
     /// Meter reads while it runs. Where the process is that one, runs `body`;
     /// a process with the variable set for another test (or by the caller)
     /// fails, so that isolation is never skipped.
@@ -15792,7 +15468,6 @@ mod meter_tests {
                         crate::allocators::skipped();
                         crate::made::at("neighbour", 0);
                         CARD_PASSES[0].fetch_add(1, Ordering::Relaxed);
-                        CARD_CLOCK_US[0].fetch_add(1, Ordering::Relaxed);
                         started.store(true, Ordering::Relaxed);
                         std::thread::sleep(Duration::from_micros(100));
                     }
@@ -15869,72 +15544,6 @@ mod meter_tests {
         let held = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let _ = host();
         held
-    }
-
-    /// The card's clock's thread of each host queue as watching it or not,
-    /// until dropped.
-    struct Watched([bool; 2]);
-
-    impl Watched {
-        fn new(queues: [bool; 2]) -> Self {
-            Watched([0, 1].map(|q| CARD_CLOCK_WATCHED[q].swap(queues[q], Ordering::Relaxed)))
-        }
-    }
-
-    impl Drop for Watched {
-        fn drop(&mut self) {
-            for (q, was) in self.0.into_iter().enumerate() {
-                CARD_CLOCK_WATCHED[q].store(was, Ordering::Relaxed);
-            }
-        }
-    }
-
-    #[test]
-    fn the_frame_line_says_how_busy_the_card_was() {
-        alone(
-            "the_frame_line_says_how_busy_the_card_was",
-            the_frame_line_body,
-        );
-    }
-
-    fn the_frame_line_body() {
-        let _serial = serial();
-        let lines = Arc::new(Mutex::new(Vec::new()));
-        tracing::subscriber::with_default(Lines(lines.clone(), tracing::Level::INFO), || {
-            let hwnd = window();
-            let mut meter = Meter::new();
-            // Nothing of ours queued for 250 ms of each second's 10
-            // frames, as far as the clock's threads counted: none watches
-            // (no send in this test, so no card's clock), then one of the
-            // two, then both.
-            for queues in [[false, false], [true, false], [false, true], [true, true]] {
-                let _watched = Watched::new(queues);
-                CARD_CLOCK_US[0].fetch_add(250_000, Ordering::Relaxed);
-                second(&mut meter, hwnd, 10, Duration::from_secs(5));
-            }
-        });
-        let lines = texts(&lines.lock().unwrap());
-        let frames: Vec<&String> = lines
-            .iter()
-            .filter(|l| l.starts_with("10.0 fps, "))
-            .collect();
-        let [unknown @ .., counted] = &frames[..] else {
-            panic!("no frame lines in {lines:#?}")
-        };
-        assert_eq!(unknown.len(), 3, "{lines:#?}");
-        // What the line said before stays as it was, for its readers.
-        for frame in &frames {
-            assert!(
-                frame.contains(" draws/frame; dropped per frame: "),
-                "{frame}"
-            );
-        }
-        let tail = " indirect executions; the card's busy share unknown (no card clock)";
-        for frame in unknown {
-            assert!(frame.ends_with(tail), "{lines:#?}");
-        }
-        let tail = " indirect executions; the card about 75% busy";
-        assert!(counted.ends_with(tail), "{counted}");
     }
 
     #[test]

@@ -28,6 +28,6 @@ Targeted unresolved memory-label waits, contiguous fallback copy commands, dirty
 - Relay checks only the completed FIFO prefix, with no temporary fence vector. Global retirement order and copyback visibility are unchanged.
 - Dependency unions compact in place, preserving the owner distinction and retaining vector capacity.
 - With LARP_OVERDRIVE_SYNC=1, sustained submit registration contention parks on a condition variable after 64 spins; the final retire gate or saturated registration release wakes waiters. Existing atomic ordering and lifetime gates remain intact.
-- Optional LARP_OVERDRIVE_CARD_CLOCK=0 disables the four diagnostic GPU-clock workers and their extra queue signals. Default remains enabled. Clock-derived GPU busy telemetry is unavailable in this mode; compare external GPU measurements instead.
+- Removed the GPU-clock telemetry subsystem entirely: four diagnostic workers, extra per-send queue signals, associated locks, counters and control flag. The actual execution fences and queue dependencies are unchanged. Clock-derived GPU busy telemetry is unavailable; use external GPU measurements.
 - Out-of-order retirement, unlocking submission during unresolved dependencies, GPU dirty-byte compaction and speculative forwarding are not implemented: they require separate proof of visibility and ownership.
 - Regression tests added but not compiled or executed. No performance claim. Do not dispatch CI until explicitly requested.
