@@ -78,6 +78,18 @@ pub(crate) fn opt_async_submit() -> bool {
     })
 }
 
+/// Optional #1959 immediate copy-fence signaling. #2253's earlier batched
+/// signal is always retained; this may trade extra signals for more overlap.
+#[inline]
+pub(crate) fn opt_early_copy_flush() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_EARLY_COPY_FLUSH").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "ON"));
+        tracing::info!(on, "perf: immediate copy-fence signal (LARP_EARLY_COPY_FLUSH)");
+        on
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::flag_on;

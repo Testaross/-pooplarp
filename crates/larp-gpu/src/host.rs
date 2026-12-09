@@ -7234,7 +7234,8 @@ pub(crate) fn settle_now(why: usize) {
     if !late() {
         return;
     }
-    crate::queue::flush_async_if_external();
+    // Internal value-wait settles can run under RELEASING/held locks.
+    // Do not drain the FIFO here: the worker may need those same locks.
     let Some(host) = host() else {
         return;
     };
@@ -7246,12 +7247,14 @@ pub(crate) fn settle_now(why: usize) {
 
 /// [`settle_now`] for a fence the title blocks on.
 pub(crate) fn settle_for_fence() {
+    crate::queue::flush_async_if_external();
     settle_now(WHY_FENCE);
 }
 
 /// [`settle_now`] for a queue the title suspends (`crate::queue`): what it
 /// was given has run when the call returns.
 pub(crate) fn settle_for_suspend() {
+    crate::queue::flush_async_if_external();
     settle_now(WHY_SYNC);
 }
 
@@ -8565,6 +8568,9 @@ impl Host {
                 }
                 COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
                 COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
+                if crate::perf_flags::opt_early_copy_flush() {
+                    self.signal_copies();
+                }
                 return;
             }
             // Reuse the already-open base list for the first fallback run.
@@ -8596,6 +8602,9 @@ impl Host {
             }
             COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
             COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
+        }
+        if crate::perf_flags::opt_early_copy_flush() {
+            self.signal_copies();
         }
     }
 
@@ -16438,6 +16447,36 @@ mod execute_own_retirement_tests {
         assert!(panicked.is_err());
         assert_eq!(SUBMIT_WINDOW.lock().unwrap().active.len(), 0);
         assert!(unwound.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn queued_tokens_cover_all_split_submissions_and_held_work() {
+        let _state = StateGuard::enter(10, 10);
+        let first = enter_submit_guard();
+        let held = enter_submit_guard();
+        let retired = Arc::new(AtomicBool::new(false));
+        let released = Arc::new(AtomicBool::new(false));
+        retire(FlagOnDrop(retired.clone()));
+        retire_release(64, FlagOnDrop(released.clone()));
+
+        assert_eq!(enter_submit_guard().advance_started(), 11);
+        assert_eq!(enter_submit_guard().advance_started(), 12);
+        drop(first);
+        FINISHED.store(12, Ordering::SeqCst);
+        bury(12);
+        assert!(!retired.load(Ordering::SeqCst));
+        assert!(!released.load(Ordering::SeqCst));
+
+        // A held FIFO operation survives until its eventual GPU submission.
+        assert_eq!(enter_submit_guard().advance_started(), 13);
+        drop(held);
+        bury(12);
+        assert!(!retired.load(Ordering::SeqCst));
+        assert!(!released.load(Ordering::SeqCst));
+        FINISHED.store(13, Ordering::SeqCst);
+        bury(13);
+        assert!(retired.load(Ordering::SeqCst));
+        assert!(wait_for_flag(&released));
     }
 
     #[test]
