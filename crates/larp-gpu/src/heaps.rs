@@ -122,12 +122,13 @@ impl<H> Default for Pool<H> {
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for Pool<ID3D12Heap> {}
 
-static POOLS: Mutex<[Pool; 4]> = Mutex::new([
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-]);
+/// Independent cache-line-aligned pools (PR #1795).
+#[repr(align(64))]
+struct PoolSlot(Mutex<Pool>);
+const _: () = assert!(std::mem::align_of::<PoolSlot>() == 64);
+static POOLS: [PoolSlot; 4] = [const {
+    PoolSlot(Mutex::new(Pool { heaps: Vec::new(), refused: false }))
+}; 4];
 
 /// Serializes slow-path `CreateHeap(128 MiB)` per heap kind so concurrent
 /// callers that miss the fast path wait and re-check the newly installed
@@ -137,17 +138,17 @@ static POOLS: Mutex<[Pool; 4]> = Mutex::new([
 static MAKE_LOCK: [Mutex<()>; 4] = [Mutex::new(()), Mutex::new(()), Mutex::new(()), Mutex::new(())];
 
 fn try_take_locked<H: Clone>(pool: &mut Pool<H>, len: u64) -> Option<(H, usize, u64)> {
-    let fullest = pool
-        .heaps
-        .iter()
-        .enumerate()
-        .filter_map(|(i, h)| {
-            let h = h.as_ref()?;
-            let (&at, &n) = h.free.iter().find(|&(_, &n)| n >= len)?;
-            Some((h.free_bytes, i, at, n))
-        })
-        .min_by_key(|&(free, ..)| free);
-    let (_, i, at, n) = fullest?;
+    let mut best: Option<(u64, usize, u64, u64)> = None;
+    for (i, slot) in pool.heaps.iter().enumerate() {
+        let Some(h) = slot.as_ref() else { continue };
+        if h.free_bytes < len || best.is_some_and(|(free, ..)| h.free_bytes >= free) {
+            continue;
+        }
+        if let Some((&at, &n)) = h.free.iter().find(|&(_, &n)| n >= len) {
+            best = Some((h.free_bytes, i, at, n));
+        }
+    }
+    let (_, i, at, n) = best?;
     let h = pool.heaps[i].as_mut()?;
     h.free.remove(&at);
     if n > len {
@@ -162,8 +163,14 @@ fn try_take_locked<H: Clone>(pool: &mut Pool<H>, len: u64) -> Option<(H, usize, 
 /// private data), heaps released.
 static COUNT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
-    POOLS.lock().unwrap_or_else(|e| e.into_inner())
+fn lock_pool(kind: usize) -> std::sync::MutexGuard<'static, Pool> {
+    POOLS[kind].0.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[inline]
+fn placed_len(size: u64) -> Option<u64> {
+    if size > MOST { return None; }
+    Some(size.max(1).next_multiple_of(STEP))
 }
 
 /// A piece of `len` bytes of a heap of `kind`: the heap, its number and the
@@ -177,14 +184,12 @@ fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
 /// heap is then installed under the lock, in a free number looked for again
 /// (one may have been released meanwhile), with its first piece cut from it.
 /// A heap is in `POOLS` only once installed, so nothing cuts from it or
-/// releases it before. Two takes short of room at once make a heap each; one
-/// that empties goes by the rule for empty heaps, as any other.
+/// releases it before. Slow-path heap creation is serialized per kind by MAKE_LOCK.
 #[track_caller]
 fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
     {
-        let mut pools = pools();
-        let pool = &mut pools[kind as usize];
-        if let Some(hit) = try_take_locked(pool, len) {
+        let mut pool = lock_pool(kind as usize);
+        if let Some(hit) = try_take_locked(&mut pool, len) {
             return Some(hit);
         }
         if pool.refused {
@@ -193,9 +198,8 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     }
     let _making = MAKE_LOCK[kind as usize].lock().unwrap_or_else(|e| e.into_inner());
     {
-        let mut pools = pools();
-        let pool = &mut pools[kind as usize];
-        if let Some(hit) = try_take_locked(pool, len) {
+        let mut pool = lock_pool(kind as usize);
+        if let Some(hit) = try_take_locked(&mut pool, len) {
             return Some(hit);
         }
         if pool.refused {
@@ -222,8 +226,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     // SAFETY: plain creation.
     let made = unsafe { device.CreateHeap(&desc, &mut heap) };
     let Some(heap) = made.ok().and(heap) else {
-        let mut pools = pools();
-        let pool = &mut pools[kind as usize];
+        let mut pool = lock_pool(kind as usize);
         if !pool.refused {
             pool.refused = true;
             tracing::warn!(kind = kind as usize, "no heap for placed buffers: buffers of this kind are committed from now on");
@@ -243,8 +246,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         free.insert(len, HEAP - len);
     }
     let made = Heap { heap: heap.clone(), free, free_bytes: HEAP - len, empty_since: None };
-    let mut pools = pools();
-    let pool = &mut pools[kind as usize];
+    let mut pool = lock_pool(kind as usize);
     let number = match pool.heaps.iter().position(Option::is_none) {
         Some(i) => {
             pool.heaps[i] = Some(made);
@@ -367,17 +369,11 @@ fn put_back_locked<H>(
 /// Skips immediately if `POOLS` is contended.
 pub(crate) fn trim_idle() {
     let released = {
-        let Ok(mut pools) = POOLS.try_lock() else { return };
-        let has_extra = pools[1..]
-            .iter()
-            .any(|p| p.heaps.iter().filter(|h| h.as_ref().is_some_and(Heap::empty)).count() > 1);
-        if !has_extra {
-            return;
-        }
         let now = std::time::Instant::now();
         let mut out = Vec::new();
-        for pool in &mut pools[1..] {
-            out.extend(take_expired_extra_empty(pool, now, PC_EMPTY_HOLD));
+        for slot in &POOLS[1..] {
+            let Ok(mut pool) = slot.0.try_lock() else { continue };
+            out.extend(take_expired_extra_empty(&mut pool, now, PC_EMPTY_HOLD));
         }
         out
     };
@@ -395,8 +391,8 @@ pub(crate) fn trim_idle() {
 fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
     let is_card = kind == Kind::Card as usize;
     let released = {
-        let mut pools = pools();
-        put_back_locked(&mut pools[kind], is_card, heap, at, len, std::time::Instant::now)
+        let mut pool = lock_pool(kind);
+        put_back_locked(&mut pool, is_card, heap, at, len, std::time::Instant::now)
     };
     // Dropped outside the lock: the host's release of the heap(s).
     for h in released {
@@ -482,10 +478,7 @@ pub(crate) fn buffer(
     state: D3D12_RESOURCE_STATES,
     flags: D3D12_RESOURCE_FLAGS,
 ) -> Option<ID3D12Resource> {
-    let len = size.max(1).next_multiple_of(STEP);
-    if len > MOST {
-        return None;
-    }
+    let len = placed_len(size)?;
     let (heap, number, at) = take(device, kind, len)?;
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -597,7 +590,7 @@ pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Poo
 /// For the line of `crate::made`: buffers placed and given back since the
 /// start, pieces lost, heaps held, heaps released since the start.
 pub(crate) fn counts() -> [u64; 5] {
-    let heaps = pools().iter().map(|p| p.heaps.iter().flatten().count() as u64).sum();
+    let heaps: u64 = (0..POOLS.len()).map(|k| lock_pool(k).heaps.iter().flatten().count() as u64).sum();
     [
         COUNT[0].load(Ordering::Relaxed),
         COUNT[1].load(Ordering::Relaxed),
@@ -610,6 +603,25 @@ pub(crate) fn counts() -> [u64; 5] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn p1795_placed_len_bounds() {
+        assert_eq!(placed_len(0), Some(STEP));
+        assert_eq!(placed_len(STEP + 1), Some(2 * STEP));
+        assert_eq!(placed_len(MOST), Some(MOST));
+        assert_eq!(placed_len(MOST + 1), None);
+        assert_eq!(placed_len(u64::MAX), None);
+    }
+
+    #[test]
+    fn p1795_pool_slots_are_independent_cache_lines() {
+        for slot in &POOLS {
+            assert_eq!(std::ptr::from_ref(slot) as usize % 64, 0);
+        }
+        assert!(std::mem::size_of::<PoolSlot>() >= 64);
+        let _card = lock_pool(0);
+        assert!(POOLS[1].0.try_lock().is_ok());
+    }
     use std::time::{Duration, Instant};
 
     #[test]
