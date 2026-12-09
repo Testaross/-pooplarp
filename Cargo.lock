@@ -219,6 +219,7 @@ dependencies = [
  "larp-hle",
  "larp-loader",
  "larp-pe",
+ "larp-recomp",
  "larp-shader",
  "larp-tracy",
  "memchr",
@@ -236,6 +237,13 @@ dependencies = [
  "thiserror",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "larp-deflate"
+version = "0.1.0"
+dependencies = [
+ "cc",
 ]
 
 [[package]]
@@ -280,6 +288,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "larp-core",
+ "larp-deflate",
  "larp-formats",
  "larp-game",
  "larp-gpu",
@@ -325,6 +334,15 @@ dependencies = [
  "larp-core",
  "larp-tracy",
  "tracing",
+]
+
+[[package]]
+name = "larp-recomp"
+version = "0.1.0"
+dependencies = [
+ "larp-loader",
+ "tracing",
+ "windows-sys",
 ]
 
 [[package]]
