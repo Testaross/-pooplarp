@@ -1,7 +1,7 @@
 name: Overdrive CUDA AI + RAM examples
 on:
   push:
-    branches: [overdrive/cuda-ai-ram, overdrive/p3-zero-copy-dev]
+    branches: [overdrive/cuda-ai-ram, overdrive/p3-zero-copy-dev, overdrive/p5-sync-source]
   workflow_dispatch:
 permissions:
   contents: read
@@ -47,7 +47,7 @@ jobs:
       - name: Upload real CUDA examples (GPU execution requires local RTX GPU)
         uses: actions/upload-artifact@v4
         with:
-          name: overdrive-cuda-sm89-${{ github.sha }}
+          name: overdrive-p5-cuda-sm89-${{ github.sha }}
           if-no-files-found: error
           path: |
             experiments/overdrive/cuda-ai-ram/overdrive_examples.exe

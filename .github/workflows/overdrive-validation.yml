@@ -1,8 +1,8 @@
-name: Overdrive v1.3.0 P4 Windows validation
+name: Overdrive v1.3.0 P5 Windows validation
 
 on:
   push:
-    branches: [overdrive/v1.2.5, overdrive/cuda-ai-ram, overdrive/p3-zero-copy-dev]
+    branches: [overdrive/v1.2.5, overdrive/cuda-ai-ram, overdrive/p3-zero-copy-dev, overdrive/p5-sync-source]
   workflow_dispatch:
 
 permissions:
@@ -65,7 +65,7 @@ jobs:
       - name: Upload build and replacement shaders
         uses: actions/upload-artifact@v4
         with:
-          name: overdrive-v1.3.0-p4-windows-${{ github.sha }}
+          name: overdrive-v1.3.0-p5-windows-${{ github.sha }}
           if-no-files-found: error
           path: |
             target/release/larp.exe

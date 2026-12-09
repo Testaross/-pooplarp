@@ -4551,7 +4551,33 @@ mod overdrive_result_ring_tests {
 /// A slot of [`CARD_FETCH`]: a 64 KiB piece as the compare cuts it, widened
 /// to 16 bytes at both ends (one more 16-byte step where the copy does not
 /// start at a multiple of 16 in its piece).
-pub(crate) const INFLIGHT_SLOT: u64 = (64 << 10) + 16;
+const INFLIGHT_PAYLOAD: usize = (64 << 10) + 16;
+const INFLIGHT_MASK_WORDS: usize = 33;
+const INFLIGHT_MASK_BYTES: usize = INFLIGHT_MASK_WORDS * 4;
+pub(crate) const INFLIGHT_SLOT: u64 = (INFLIGHT_PAYLOAD + 144) as u64;
+
+// Decode zero-suppressed 64-byte blocks. The dense path borrows the
+// mapped payload directly; stale payload for absent blocks is never read.
+fn sparse_piece<'a>(payload: &'a [u8], mask: &[u32], from: usize, to: usize, scratch: &'a mut Vec<u8>) -> &'a [u8] {
+    debug_assert!(from <= to && to <= payload.len());
+    if from == to { return &payload[from..to]; }
+    let (first, end) = (from / 64, to.div_ceil(64));
+    let present = |b: usize| (mask[b / 32] & (1u32 << (b % 32))) != 0;
+    if (first..end).all(present) { return &payload[from..to]; }
+    scratch.clear();
+    scratch.resize(to - from, 0);
+    let mut b = first;
+    while b < end {
+        if !present(b) { b += 1; continue; }
+        let start = b;
+        b += 1;
+        while b < end && present(b) { b += 1; }
+        let a = (start * 64).max(from);
+        let z = (b * 64).min(to);
+        scratch[a - from..z - from].copy_from_slice(&payload[a..z]);
+    }
+    scratch
+}
 
 /// The slots for `bytes` asked of [`INFLIGHT_FETCH_BYTES`]: one per 64 KiB,
 /// rounded down to a power of two (at least 1, at most 2^15: the shader's
@@ -4606,7 +4632,8 @@ pub(crate) fn inflight_gets_slot(k: u32, floor: u32, slots: u32) -> bool {
 /// `ByteAddressBuffer` form with an embedded root signature, which Wine's
 /// own compiler does not take.
 pub(crate) const CARD_FETCH: &str = r#"
-#define SLOT 65552u
+#define SLOT 65696u
+#define PAYLOAD 65552u
 #define NONE 0xffffffffu
 cbuffer Span : register(b0) {
     uint first;    // the first piece
@@ -4623,6 +4650,9 @@ RWStructuredBuffer<uint> differs : register(u0);
 RWStructuredBuffer<uint> table : register(u1);
 RWStructuredBuffer<uint> fetched : register(u2);
 groupshared uint ticket;
+#ifdef OVERDRIVE_SPARSE
+groupshared uint nonzero[33];
+#endif
 [numthreads(64, 1, 1)]
 void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex) {
     [loop]
@@ -4648,6 +4678,35 @@ void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex) {
             lo = lo & ~15u;
             hi = (hi + 15u) & ~15u;
             uint into = (k % slots) * (SLOT / 4u);
+#ifdef OVERDRIVE_SPARSE
+            if (t < 33u) nonzero[t] = 0u;
+            GroupMemoryBarrierWithGroupSync();
+            // Each lane owns a 64-byte block. All bytes in the block are
+            // retained exactly if any dword is nonzero; zero blocks never
+            // cross into the CPU-visible readback heap.
+            for (uint block = t; block < (hi - lo + 63u) / 64u; block += 64u) {
+                uint words[16];
+                uint bits = 0u;
+                [unroll]
+                for (uint j = 0u; j < 16u; ++j) {
+                    uint at = lo + block * 64u + j * 4u;
+                    words[j] = 0u;
+                    if (at < hi) words[j] = now[at / 4u];
+                    bits |= words[j];
+                }
+                if (bits != 0u) {
+                    InterlockedOr(nonzero[block / 32u], 1u << (block % 32u));
+                    [unroll]
+                    for (uint j = 0u; j < 16u; ++j) {
+                        uint at = lo + block * 64u + j * 4u;
+                        if (at < hi) fetched[into + block * 16u + j] = words[j];
+                    }
+                }
+            }
+            GroupMemoryBarrierWithGroupSync();
+            if (t < 33u) fetched[into + PAYLOAD / 4u + t] = nonzero[t];
+            GroupMemoryBarrierWithGroupSync();
+#else
             [loop]
             for (uint at = lo + t * 16u; at < hi; at += 1024u) {
                 uint w = at / 4u;
@@ -4657,6 +4716,7 @@ void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex) {
                 fetched[d + 2u] = now[w + 2u];
                 fetched[d + 3u] = now[w + 3u];
             }
+#endif
         }
     }
 }
@@ -5465,6 +5525,9 @@ struct Flight {
     layers: Vec<crate::cardzones::Layer>,
     /// As [`Sent`]'s.
     sent_at: crate::cardzones::Sending,
+    // The D3D12 execution fence completed; allocators can return to the
+    // pool even if an older flight still blocks guest-visible landing.
+    allocators_reclaimed: bool,
 }
 
 impl Flight {
@@ -5958,7 +6021,7 @@ impl ReadSettle {
         let (mut before, mut total) = (None, 0u64);
         for list in runs {
             for step in &list.deferred().copies {
-                if before.is_none() && blocked_by_steps(&written, &by_copy, std::iter::once(step)).is_some() {
+                if before.is_none() && blocked_by_steps(&written, &by_copy, std::iter::once(step), None).is_some() {
                     before = Some(total);
                     read_first(step, &written, &by_copy);
                 }
@@ -6336,11 +6399,8 @@ fn plan_card_order(runs: &[&HostList]) {
         let met = items.iter().filter(|t| t.kind == 1 && any_written(t.from, t.to)).count();
         FILL_LATE[3].fetch_add(met as u64, Ordering::Relaxed);
     }
-    let one_owner = |from: usize, to: usize| -> Option<usize> {
-        let mut owners = by_copy.iter().filter(|&&(_, a, b)| a < to && from < b).map(|&(o, _, _)| o);
-        let first = owners.next()?;
-        owners.all(|o| o == first).then_some(first)
-    };
+    let dependency_index = OwnerIndex::new(&by_copy);
+    let one_owner = |from: usize, to: usize| dependency_index.one(from, to);
     // (Not the fed heap: the layer puts no copy of its own into it.)
     let usable = |c: &crate::shadow::Shadow, from: usize, len: usize| {
         !c.writes_stay() && c.offset_in(from as u64).is_some() && c.left(from as u64) >= len as u64
@@ -6397,7 +6457,7 @@ fn plan_card_order(runs: &[&HostList]) {
                     if !usable(&source, src, len) || !usable(&dest, dst, len) || key(&source) == key(&dest) {
                         return Err("the fed heap's copy, too short, or the same copy");
                     }
-                    if by_copy.iter().any(|&(o, a, b)| a < src + len && src < b && o != key(&source)) {
+                    if dependency_index.other(key(&source), src, src + len) {
                         return Err("another copy's shaders write its source");
                     }
                     // The other steps over the destination's bytes. One before
@@ -6479,7 +6539,7 @@ fn plan_card_order(runs: &[&HostList]) {
                 }
                 let (from, to) = (t.from, t.to);
                 let mine = t.shadow_ptr;
-                if !touches_other(&written, &by_copy, mine, from, to) {
+                if !dependency_index.other(mine, from, to) {
                     continue;
                 }
                 let Some(copy) = clone_step_shadow(runs, t.list, t.step_idx) else {
@@ -6494,12 +6554,12 @@ fn plan_card_order(runs: &[&HostList]) {
                     // CPU writes nothing there that the card copy wrote.
                     let mut pieces = Vec::new();
                     let mut sources = Vec::new();
-                    for &(o, a, b) in by_copy.iter().filter(|&&(o, a, b)| o != mine && a < to && from < b) {
+                    for (o, a, b) in dependency_index.overlaps(from, to).filter(|&(o, _, _)| o != mine) {
                         let (a, b) = (a.max(from), b.min(to));
                         if o == 0 {
                             return Err("a read-back writes those bytes");
                         }
-                        if by_copy.iter().any(|&(p, c, d)| p != o && c < b && a < d) {
+                        if dependency_index.other(o, a, b) {
                             return Err("two copies' shaders write the same bytes");
                         }
                         let source = owners.iter().find(|w| w.0 == o).map(|w| w.1.clone()).ok_or("the writing flight is being landed")?;
@@ -6655,6 +6715,54 @@ fn touches(ranges: &[(usize, usize)], from: usize, to: usize) -> bool {
     ranges.get(at).is_some_and(|r| r.0 < to)
 }
 
+/// Address-ordered dependency index. Each prefix retains the largest end
+/// and the largest end from a different owner. A binary search then answers
+/// any-owner/other-owner queries without scanning every aliased range.
+struct OwnerIndex {
+    // (start, end, owner, max-end owner, max-end, other max-end)
+    rows: Vec<(usize, usize, usize, usize, usize, usize)>,
+}
+impl OwnerIndex {
+    fn new(ranges: &[(usize, usize, usize)]) -> Self {
+        let mut rows: Vec<_> = ranges.iter().filter(|r| r.1 < r.2)
+            .map(|&(owner, from, to)| (from, to, owner, 0, 0, 0)).collect();
+        rows.sort_unstable_by_key(|r| r.0);
+        let (mut best_owner, mut best, mut second) = (0, 0, 0);
+        for row in &mut rows {
+            let (owner, end) = (row.2, row.1);
+            if owner == best_owner {
+                best = best.max(end);
+            } else if end > best {
+                second = best;
+                best = end;
+                best_owner = owner;
+            } else {
+                second = second.max(end);
+            }
+            (row.3, row.4, row.5) = (best_owner, best, second);
+        }
+        Self { rows }
+    }
+    fn prefix(&self, from: usize, to: usize) -> Option<&(usize, usize, usize, usize, usize, usize)> {
+        if from >= to { return None; }
+        let n = self.rows.partition_point(|r| r.0 < to);
+        self.rows.get(n.checked_sub(1)?).filter(|r| r.4 > from)
+    }
+    fn other(&self, owner: usize, from: usize, to: usize) -> bool {
+        self.prefix(from, to).is_some_and(|r| if r.3 == owner { r.5 > from } else { r.4 > from })
+    }
+    fn one(&self, from: usize, to: usize) -> Option<usize> {
+        let r = self.prefix(from, to)?;
+        (r.5 <= from).then_some(r.3)
+    }
+    fn overlaps(&self, from: usize, to: usize) -> impl Iterator<Item = (usize, usize, usize)> + '_ {
+        let end = self.rows.partition_point(|r| r.0 < to);
+        let start = self.rows[..end].partition_point(|r| r.4 <= from);
+        self.rows[start..end].iter().filter(move |r| from < to && r.1 > from)
+            .map(|r| (r.2, r.0, r.1))
+    }
+}
+
 /// Whether `[from, to)` of `copy` overlaps an in-flight write belonging to
 /// another host copy or to a read-back (`owner == 0`).
 fn touches_other(
@@ -6744,6 +6852,7 @@ fn blocked_by_steps<'a>(
     written: &[(usize, usize)],
     by_copy: &[(usize, usize, usize)],
     steps: impl IntoIterator<Item = &'a Step>,
+    index: Option<&OwnerIndex>,
 ) -> Option<(usize, Option<usize>)> {
     if written.is_empty() {
         return None;
@@ -6776,7 +6885,7 @@ fn blocked_by_steps<'a>(
                 if read_stat.is_none() && !planned(step) {
                     let (from, to) = (*address, *address + *len);
                     let copy = std::sync::Arc::as_ptr(shadow) as usize;
-                    if touches_other(written, by_copy, copy, from, to) {
+                    if index.map_or_else(|| touches_other(written, by_copy, copy, from, to), |i| i.other(copy, from, to)) {
                         read_stat = Some(Some(17));
                     }
                 }
@@ -6786,7 +6895,7 @@ fn blocked_by_steps<'a>(
                 if read_stat.is_none() {
                     let (from, to) = (*address, *address + *len);
                     let copy = std::sync::Arc::as_ptr(shadow) as usize;
-                    if touches_other(written, by_copy, copy, from, to) {
+                    if index.map_or_else(|| touches_other(written, by_copy, copy, from, to), |i| i.other(copy, from, to)) {
                         read_stat = Some(Some(17));
                     }
                 }
@@ -6810,10 +6919,11 @@ fn blocked_by(
     if written.is_empty() {
         return None;
     }
+    let index = (by_copy.len() >= 16).then(|| OwnerIndex::new(by_copy));
     let mut read_stat: Option<Option<usize>> = None;
     for list in runs {
         let deferred = list.deferred();
-        if let Some((why, stat)) = blocked_by_steps(written, by_copy, &deferred.copies) {
+        if let Some((why, stat)) = blocked_by_steps(written, by_copy, &deferred.copies, index.as_ref()) {
             if why == WHY_RUN {
                 return Some(WHY_RUN);
             }
@@ -7025,21 +7135,30 @@ pub(crate) fn late_met(wait: &crate::list::ValueWait) -> Option<[u64; 2]> {
         }
     }
     if overdrive_sync() {
-        // Do not drain unrelated flights for an unresolved memory label.
-        // Preserve the submission lock used by settle_now: no new writes
-        // can join while the relevant producer/landing is being waited for.
+        // Wait for only overlapping producers, without monopolizing the
+        // submission mutex. Reacquire it before observing guest memory:
+        // a new producer may have entered while we were asleep.
         let host = host()?;
-        let locking = crate::submitzones::within(crate::submitzones::Kind::Lock);
+        let end = address.saturating_add(bytes);
+        let overlaps = |at: usize, n: usize| at < end && address < at.saturating_add(n);
+        let clear = |line: &Line| {
+            !touches(&line.written, address, end)
+                && !line.in_hand.iter().any(|(at, _, n)| overlaps(*at, *n))
+                && !line.line.iter().any(|item| matches!(item, Late::Write(at, _, n, _) if overlaps(*at, *n)))
+        };
+        for _ in 0..2 {
+            let submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+            if clear(&line()) {
+                return wait.met().then_some([0; 2]);
+            }
+            drop(submitted);
+            relay_wait(WHY_VALUE, &clear);
+        }
+        // Bounded retries: retain the original exclusion guarantee if
+        // other threads continuously publish overlapping writes.
         let _submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
-        drop(locking);
-        let end=address.saturating_add(bytes);
-        let overlaps=|at:usize,n:usize| at<end && address<at.saturating_add(n);
-        relay_wait(WHY_VALUE, |line| {
-            !touches(&line.written,address,end)
-                && !line.in_hand.iter().any(|(at,_,n)|overlaps(*at,*n))
-                && !line.line.iter().any(|item| matches!(item,Late::Write(at,_,n,_) if overlaps(*at,*n)))
-        });
-        wait.met().then_some([0;2])
+        relay_wait(WHY_VALUE, clear);
+        wait.met().then_some([0; 2])
     } else {
         settle_now(WHY_VALUE);
         wait.met().then_some([0; 2])
@@ -7224,8 +7343,13 @@ fn relay_worker() {
     let Ok(event) = (unsafe { CreateEventW(None, false, false, None) }) else {
         fail(format_args!("no event for the thread that lands submissions sent ahead"));
     };
+    let Ok(other_event) = (unsafe { CreateEventW(None, false, false, None) }) else {
+        fail(format_args!("no second relay fence event"));
+    };
+    let events = [event, other_event];
+    let mut armed = [None::<u64>; 2];
     let mut fetch: Option<RelayFetch> = None;
-    loop {
+    'relay: loop {
         let next = {
             let mut line = line();
             loop {
@@ -7245,7 +7369,30 @@ fn relay_worker() {
                 if n == 0 {
                     // The first thing is a flight the card has not run.
                     let Late::Run(flight) = &line.line[0] else { unreachable!("non-flight blocked landing") };
-                    break Err((flight.queue, flight.fence));
+                    let (queue, target) = (flight.queue, flight.fence);
+                    let mut other_target = None;
+                    if overdrive_sync() && completed.iter().all(|&v| v != u64::MAX) {
+                        let mut reclaimed = Vec::new();
+                        for item in &mut line.line {
+                            let Late::Run(f) = item else { continue; };
+                            if f.fence <= completed[f.queue] && !f.allocators_reclaimed {
+                                for &i in &f.order {
+                                    reclaimed.extend(f.lists[i].host().take_completed_allocators().into_iter().flatten());
+                                }
+                                f.allocators_reclaimed = true;
+                            } else if f.queue != queue && f.fence > completed[f.queue] && other_target.is_none() {
+                                other_target = Some(f.fence);
+                            }
+                        }
+                        if !reclaimed.is_empty() {
+                            // Returning allocators can take pool locks. Do it
+                            // outside LINE; no guest-visible state has moved.
+                            drop(line);
+                            drop(reclaimed);
+                            continue 'relay;
+                        }
+                    }
+                    break Err((queue, target, other_target));
                 }
                 line.settling = true;
                 let items: Vec<Late> = line.line.drain(..n).collect();
@@ -7261,16 +7408,50 @@ fn relay_worker() {
         };
         match next {
             Ok(items) => host.relay_land(items, &mut fetch),
-            Err((queue, target)) => {
+            Err((queue, target, other_target)) => {
                 let waiting = std::time::Instant::now();
-                // SAFETY: the flight's queue's fence and this thread's event.
-                let waited = unsafe {
-                    host.fences[queue].SetEventOnCompletion(target, event).map(|()| {
-                        wait_card(event, "the relay", queue, target, None);
-                    })
-                };
-                if waited.is_err() {
-                    std::thread::sleep(std::time::Duration::from_millis(1));
+                if !overdrive_sync() {
+                    let waited = unsafe {
+                        host.fences[queue].SetEventOnCompletion(target, event).map(|()| {
+                            wait_card(event, "the relay", queue, target, None);
+                        })
+                    };
+                    if waited.is_err() { std::thread::sleep(std::time::Duration::from_millis(1)); }
+                } else {
+                    // One outstanding event registration per queue. Wake on
+                    // either queue's completion, without a busy polling thread.
+                    let mut desired = [None; 2];
+                    desired[queue] = Some(target);
+                    desired[crate::queues::other(queue)] = other_target;
+                    let mut any = false;
+                    for q in 0..2 {
+                        let done = unsafe { host.fences[q].GetCompletedValue() };
+                        if done == u64::MAX {
+                            fail(format_args!("GPU device removed while waiting for relay fences"));
+                        }
+                        if let Some(old) = armed[q] {
+                            if done >= old { armed[q] = None; }
+                        }
+                        if let Some(value) = desired[q] {
+                            if done >= value { continue 'relay; }
+                            if armed[q].is_none() {
+                                if unsafe { host.fences[q].SetEventOnCompletion(value, events[q]) }.is_err() {
+                                    std::thread::sleep(std::time::Duration::from_millis(1));
+                                    continue 'relay;
+                                }
+                                armed[q] = Some(value);
+                            }
+                            any = true;
+                        }
+                    }
+                    if any {
+                        let _noted = crate::stall::doing(crate::stall::Doing::CardWait, 0);
+                        let result = unsafe { windows::Win32::System::Threading::WaitForMultipleObjects(&events, false, 10_000) };
+                        if result == windows::Win32::Foundation::WAIT_FAILED {
+                            fail(format_args!("relay multi-fence event wait failed"));
+                        }
+                        // Timeout also rechecks device removal and fences.
+                    }
                 }
                 RELAY_STATS[2].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
             }
@@ -8945,13 +9126,16 @@ impl Host {
         use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
         use windows::Win32::Graphics::Direct3D::ID3DBlob;
         let made = (|| -> windows::core::Result<CardInflight> {
+            let fetch_source = if overdrive_sync() {
+                format!("#define OVERDRIVE_SPARSE 1\n{CARD_FETCH}")
+            } else { CARD_FETCH.to_owned() };
             let mut code: Option<ID3DBlob> = None;
             // SAFETY: the source and names live through the call; the out
             // pointer is ours.
             unsafe {
                 D3DCompile(
-                    CARD_FETCH.as_ptr().cast(),
-                    CARD_FETCH.len(),
+                    fetch_source.as_ptr().cast(),
+                    fetch_source.len(),
                     windows::core::s!("card fetch in flight"),
                     None,
                     None,
@@ -9847,7 +10031,7 @@ impl Host {
     fn relay_card_inflight(&self, plans: &[&CardPlan]) -> usize {
         let _zone = larp_tracy::zone!("relay: card copies fetched in flight");
         use std::sync::Arc;
-        type Piece = (Arc<crate::shadow::Shadow>, usize, usize, usize, u64);
+        type Piece = (Arc<crate::shadow::Shadow>, usize, usize, usize, usize, u64);
         let mut pieces: Vec<Piece> = Vec::new();
         let mut prefix=0usize;
         {
@@ -9916,7 +10100,7 @@ impl Host {
                         let Some(&k) = tickets.get(&(copy, piece)) else {
                             return false;
                         };
-                        if lo < from || (hi - from) as u64 > INFLIGHT_SLOT {
+                        if lo < from || hi - from > INFLIGHT_PAYLOAD {
                             return false;
                         }
                         let slot = inflight.fetched.1 + (k % slots) as usize * INFLIGHT_SLOT as usize;
@@ -9928,7 +10112,7 @@ impl Host {
                             .map(|b| (b.1, b.2))
                             .collect();
                         for (a, b) in crate::shadow::outside(lo, hi, newer) {
-                            pieces.push((r.shadow.clone(), a, b, slot + (a - from), plan.sent_as));
+                            pieces.push((r.shadow.clone(), a, b, slot, a - from, plan.sent_as));
                         }
                     }
                 }
@@ -9947,10 +10131,17 @@ impl Host {
         // their tickets are landed (`inflight_tickets_landed`, after this).
         let mut title = Vec::new();
         let (mut written, mut bytes) = (0, 0u64);
-        for (shadow, lo, hi, at, after) in &pieces {
-            // SAFETY: inside the mapping of the slots (checked above); the
-            // copy into it ran in the plan's flight, which the card has run.
-            let gpu = unsafe { std::slice::from_raw_parts(*at as *const u8, hi - lo) };
+        let mut sparse_scratch = Vec::new();
+        for (shadow, lo, hi, slot, offset, after) in &pieces {
+            // SAFETY: the completed flight owns this fixed slot until its
+            // ticket is retired; payload and mask lie inside its mapping.
+            let gpu = if overdrive_sync() {
+                let payload = unsafe { std::slice::from_raw_parts(*slot as *const u8, INFLIGHT_PAYLOAD) };
+                let mask = unsafe { std::slice::from_raw_parts((*slot + INFLIGHT_PAYLOAD) as *const u32, INFLIGHT_MASK_BYTES / 4) };
+                sparse_piece(payload, mask, *offset, *offset + hi - lo, &mut sparse_scratch)
+            } else {
+                unsafe { std::slice::from_raw_parts((*slot + *offset) as *const u8, hi - lo) }
+            };
             written += shadow.card_merge_relay(*lo, gpu, *after, &mut title);
             bytes += (hi - lo) as u64;
         }
@@ -10776,6 +10967,7 @@ impl Host {
                 touch: sent.touch,
                 layers: sent.layers,
                 sent_at: sent.sent_at,
+                allocators_reclaimed: false,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes, mark)| Late::Write(at, what, bytes, mark)));
             *flying >= LATE_MOST
@@ -10860,6 +11052,7 @@ impl Host {
                 touch: Some(FlightTouch::Ready(Box::new(touch))),
                 layers,
                 sent_at,
+                allocators_reclaimed: false,
             }));
         }
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
@@ -10956,6 +11149,22 @@ impl Host {
             PLANNED.with(|p| p.borrow_mut().clear());
         }
         crate::submitzones::to(crate::submitzones::Place::Blocked);
+        if late && overdrive_sync() {
+            // Only this preflight is restartable: no title copies, resource
+            // snapshots, submission stamp or queue sends have happened yet.
+            // Later waits keep the lock because those operations are not
+            // independently restartable. Rebuild the thread-local plan after
+            // reacquiring the lock; no stale producer proof can be reused.
+            for _ in 0..2 {
+                if late_blocked(runs) != Some(WHY_READ) { break; }
+                submitting(0, 0);
+                drop(submitted);
+                relay_wait(WHY_READ, |line| blocked_by(&line.written, &line.by_copy, runs, false).is_none());
+                submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+                submitting(1, runs.len());
+                plan_card_order(runs);
+            }
+        }
         if !late {
             self.settle(&mut submitted, WHY_SYNC);
         } else if let Some(why) = late_blocked(runs) {
@@ -12041,6 +12250,13 @@ impl HostList {
     pub(crate) fn release(&self) {
         self.clear();
         *self.leases.lock().unwrap_or_else(|e| e.into_inner()) = [None, None, None];
+    }
+
+    // Only for a detached list whose execution fence has completed.
+    // Keep all deferred state, readback resources and guest-visible
+    // completion actions alive until ordered landing.
+    fn take_completed_allocators(&self) -> [Option<crate::allocators::Lease>; 3] {
+        std::mem::take(&mut *self.leases.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     /// Whether the list was given back ([`HostList::release`]) and not
@@ -19658,5 +19874,46 @@ mod overdrive_p5_sync_tests {
         assert!(registration_blocked(RETIRE_GATE_ONE));
         assert!(registration_blocked(REG_COUNT_MASK));
         assert!(!registration_blocked(REG_COUNT_MASK - REG_ONE));
+    }
+}
+
+#[cfg(test)]
+mod overdrive_p5_final_tests {
+    use super::*;
+
+    #[test]
+    fn owner_index_matches_linear_queries() {
+        let ranges = [(0, 0, 3), (1, 1, 8), (1, 4, 20), (2, 7, 10), (3, 12, 17), (0, 20, 22)];
+        let index = OwnerIndex::new(&ranges);
+        for from in 0..24 {
+            for to in from+1..25 {
+                for owner in 0..5 {
+                    assert_eq!(index.other(owner, from, to),
+                        ranges.iter().any(|&(o,a,b)| o != owner && a < to && from < b));
+                }
+                let mut owners: Vec<_> = ranges.iter().filter(|&&(_,a,b)| a < to && from < b).map(|r| r.0).collect();
+                owners.sort_unstable(); owners.dedup();
+                assert_eq!(index.one(from,to), (owners.len()==1).then(|| owners[0]));
+                let mut found: Vec<_> = index.overlaps(from,to).collect();
+                let mut expected: Vec<_> = ranges.iter().copied().filter(|&(_,a,b)| a < to && from < b).collect();
+                found.sort_unstable(); expected.sort_unstable(); assert_eq!(found,expected);
+            }
+        }
+        assert!(!index.other(1, 8, 8));
+    }
+
+    #[test]
+    fn sparse_readback_never_reads_stale_zero_blocks() {
+        let data = vec![0xa5; INFLIGHT_PAYLOAD];
+        let mut mask = [0u32; INFLIGHT_MASK_WORDS];
+        mask[0] = 0b101;
+        mask[32] = 1;
+        let mut scratch = Vec::new();
+        let got = sparse_piece(&data, &mask, 32, 160, &mut scratch);
+        assert_eq!(&got[..32], &[0xa5;32]);
+        assert_eq!(&got[32..96], &[0;64]);
+        assert_eq!(&got[96..], &[0xa5;32]);
+        assert_eq!(sparse_piece(&data,&mask,65536,65552,&mut scratch), &[0xa5;16]);
+        assert_eq!(sparse_piece(&data,&mask,64,128,&mut scratch), &[0;64]);
     }
 }
