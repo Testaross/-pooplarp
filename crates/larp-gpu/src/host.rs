@@ -156,6 +156,26 @@ static FINISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 ///   without self-deadlocking while keeping new submitters blocked until the outermost idle drop
 ///   finishes).
 static REGISTERING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+// P5: park prolonged registration contention without changing the packed atomic protocol.
+static REG_PARK: Mutex<()> = Mutex::new(());
+static REG_READY: std::sync::Condvar = std::sync::Condvar::new();
+
+fn registration_blocked(raw: u64) -> bool {
+    retire_gate_count(raw) != 0 || reg_count(raw) >= REG_COUNT_MAX
+}
+
+fn registration_wake() {
+    // Pair notification with the waiter's predicate check to prevent a lost wake.
+    let _guard = REG_PARK.lock().unwrap_or_else(|e| e.into_inner());
+    REG_READY.notify_all();
+}
+
+fn registration_park() {
+    let mut guard = REG_PARK.lock().unwrap_or_else(|e| e.into_inner());
+    while registration_blocked(REGISTERING.load(Ordering::SeqCst)) {
+        guard = REG_READY.wait(guard).unwrap_or_else(|e| e.into_inner());
+    }
+}
 const REG_SHIFT: u32 = 40;
 const REG_ONE: u64 = 1u64 << REG_SHIFT;
 const REG_TOKEN_MASK: u64 = (1u64 << REG_SHIFT) - 1;
@@ -200,7 +220,10 @@ struct IdleRetireGateGuard;
 
 impl Drop for IdleRetireGateGuard {
     fn drop(&mut self) {
-        REGISTERING.fetch_sub(RETIRE_GATE_ONE, Ordering::SeqCst);
+        let before = REGISTERING.fetch_sub(RETIRE_GATE_ONE, Ordering::SeqCst);
+        if overdrive_sync() && retire_gate_count(before) == 1 {
+            registration_wake();
+        }
     }
 }
 
@@ -312,7 +335,10 @@ struct DisarmRegisteringOnDrop;
 
 impl Drop for DisarmRegisteringOnDrop {
     fn drop(&mut self) {
-        REGISTERING.fetch_sub(REG_ONE, Ordering::SeqCst);
+        let before = REGISTERING.fetch_sub(REG_ONE, Ordering::SeqCst);
+        if overdrive_sync() && reg_count(before) == REG_COUNT_MAX {
+            registration_wake();
+        }
     }
 }
 
@@ -410,7 +436,7 @@ fn enter_submit_guard() -> ActiveGuard {
     let mut spins = 0u32;
     let token = loop {
         let cur = REGISTERING.load(Ordering::SeqCst);
-        if retire_gate_count(cur) != 0 || reg_count(cur) >= REG_COUNT_MAX {
+        if registration_blocked(cur) {
             #[cfg(test)]
             if retire_gate_count(cur) != 0 {
                 run_enter_submit_guard_hook(GuardHookStage::BlockedOnRetireGate);
@@ -418,6 +444,9 @@ fn enter_submit_guard() -> ActiveGuard {
             if spins < 64 {
                 spins += 1;
                 std::hint::spin_loop();
+            } else if overdrive_sync() {
+                registration_park();
+                spins = 0;
             } else {
                 std::thread::yield_now();
             }
@@ -5395,8 +5424,8 @@ fn inflight_tickets_landed(plans: &[&CardPlan]) {
 /// first flight it has not run. A later flight never lands before an
 /// earlier one, whichever queue each ran on, and what follows a flight (its
 /// bottom-of-pipe writes, signals) never before the flight.
-fn landable(line: &[Option<(usize, u64)>], completed: [u64; 2]) -> usize {
-    line.iter().position(|f| f.is_some_and(|(q, f)| f > completed[q])).unwrap_or(line.len())
+fn landable(line: impl IntoIterator<Item = Option<(usize, u64)>>, completed: [u64; 2]) -> usize {
+    line.into_iter().take_while(|f| !f.is_some_and(|(q, f)| f > completed[q])).count()
 }
 
 /// For one plan of copies in the card's memory, with [`late`]: `flags`
@@ -6861,14 +6890,18 @@ fn touches_other(
 fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = (usize, usize)>) {
     ranges.extend(more.into_iter().filter(|r| r.0 < r.1));
     ranges.sort_unstable();
-    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for &(from, to) in ranges.iter() {
-        match out.last_mut() {
-            Some(last) if from <= last.1 => last.1 = last.1.max(to),
-            _ => out.push((from, to)),
+    // Compact in place, retaining allocation capacity across submissions.
+    let mut used = 0;
+    for i in 0..ranges.len() {
+        let (from, to) = ranges[i];
+        if used != 0 && from <= ranges[used - 1].1 {
+            ranges[used - 1].1 = ranges[used - 1].1.max(to);
+        } else {
+            ranges[used] = (from, to);
+            used += 1;
         }
     }
-    *ranges = out;
+    ranges.truncate(used);
 }
 
 /// `(owner, from, to)` ranges joined per `owner` where they overlap or touch.
@@ -6878,14 +6911,17 @@ fn join_copy_ranges(
 ) {
     ranges.extend(more.into_iter().filter(|r| r.1 < r.2));
     ranges.sort_unstable();
-    let mut out: Vec<(usize, usize, usize)> = Vec::with_capacity(ranges.len());
-    for &(owner, from, to) in ranges.iter() {
-        match out.last_mut() {
-            Some(last) if last.0 == owner && from <= last.2 => last.2 = last.2.max(to),
-            _ => out.push((owner, from, to)),
+    let mut used = 0;
+    for i in 0..ranges.len() {
+        let (owner, from, to) = ranges[i];
+        if used != 0 && ranges[used - 1].0 == owner && from <= ranges[used - 1].2 {
+            ranges[used - 1].2 = ranges[used - 1].2.max(to);
+        } else {
+            ranges[used] = (owner, from, to);
+            used += 1;
         }
     }
-    *ranges = out;
+    ranges.truncate(used);
 }
 
 /// Whether anything is in the air.
@@ -7417,20 +7453,18 @@ fn relay_worker() {
                     line = RELAY_MOVED.wait(line).unwrap_or_else(|e| e.into_inner());
                     continue;
                 }
-                let fences: Vec<Option<(usize, u64)>> = line
-                    .line
-                    .iter()
-                    .map(|l| match l {
-                        Late::Run(flight) => Some((flight.queue, flight.fence)),
-                        _ => None,
-                    })
-                    .collect();
+                // Query the fences once, then examine only the landable FIFO prefix.
+                // No temporary vector and no scan past the first unfinished flight.
                 // SAFETY: plain queries.
                 let completed = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
-                let n = landable(&fences, completed);
+                let n = landable(line.line.iter().map(|l| match l {
+                    Late::Run(flight) => Some((flight.queue, flight.fence)),
+                    _ => None,
+                }), completed);
                 if n == 0 {
                     // The first thing is a flight the card has not run.
-                    break Err(fences[0].unwrap_or((crate::queues::GRAPHICS, 0)));
+                    let Late::Run(flight) = &line.line[0] else { unreachable!("non-flight blocked landing") };
+                    break Err((flight.queue, flight.fence));
                 }
                 line.settling = true;
                 let items: Vec<Late> = line.line.drain(..n).collect();
@@ -8126,6 +8160,12 @@ impl Host {
 
     /// The card's clock ([`CARD_CLOCK_US`]), made at the first send.
     fn card_clock(&self) -> Option<&'static CardClock> {
+        // Optional P5 fast path: the clock's fences and four workers are telemetry,
+        // not execution dependencies. Keep enabled by default for A/B measurements.
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        if !*ENABLED.get_or_init(|| !std::env::var_os("LARP_OVERDRIVE_CARD_CLOCK").is_some_and(|v| v == "0")) {
+            return None;
+        }
         static CLOCK: OnceLock<Option<CardClock>> = OnceLock::new();
         static WATCH: std::sync::Once = std::sync::Once::new();
         let clock = CLOCK
@@ -19975,5 +20015,39 @@ mod fault_address_tests {
         assert!(fault_in(raw, source).ends_with("below its source)"));
         let va = sign_extended_fault(raw).unwrap_or(raw);
         assert_eq!(fault_in(va, source), " (fault at source +0x40000)");
+    }
+}
+
+#[cfg(test)]
+mod overdrive_p5_sync_tests {
+    use super::*;
+
+    #[test]
+    fn fifo_prefix_does_not_consume_after_first_blocker() {
+        let mut visited = 0;
+        let entries = [Some((0, 1)), None, Some((1, 5)), Some((0, 2))];
+        let n = landable(entries.into_iter().inspect(|_| visited += 1), [2, 4]);
+        assert_eq!(n, 2);
+        assert_eq!(visited, 3);
+        assert_eq!(landable(entries, [2, 5]), 4);
+        assert_eq!(landable([Some((1, 5)), None], [2, 4]), 0);
+    }
+
+    #[test]
+    fn compact_ranges_preserves_union_and_owner() {
+        let mut r = vec![(10, 15), (20, 25)];
+        join_ranges(&mut r, [(0, 10), (14, 20), (30, 31), (32, 32)]);
+        assert_eq!(r, vec![(0, 25), (30, 31)]);
+        let mut r = vec![(1, 10, 20), (2, 10, 20)];
+        join_copy_ranges(&mut r, [(1, 20, 25), (2, 0, 10), (3, 10, 10)]);
+        assert_eq!(r, vec![(1, 10, 25), (2, 0, 20)]);
+    }
+
+    #[test]
+    fn packed_registration_park_predicate() {
+        assert!(!registration_blocked(1));
+        assert!(registration_blocked(RETIRE_GATE_ONE));
+        assert!(registration_blocked(REG_COUNT_MASK));
+        assert!(!registration_blocked(REG_COUNT_MASK - REG_ONE));
     }
 }

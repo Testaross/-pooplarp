@@ -22,3 +22,12 @@ LARP_OVERDRIVE_SYNC=1 enables FIFO compare-result reservations, partial backpres
 
 ## P4 build candidate
 Targeted unresolved memory-label waits, contiguous fallback copy commands, dirty-ticket-only lookup, single-pass AVX2 merge masks, immediate staged-CUDA rejection bypass and two-warp CUDA hash reduction. Existing P3 experimental paths are still opt-in. No blind resource fence removal or speculative chained forwarding, since bindless visibility and guest CPU writes are not fully tracked. No GPU dirty-byte compaction yet: the existing VRAM hash baseline is not a full byte snapshot. The standalone hardware test is a gate before gameplay, not run on hosted CI. No frame-time claim.
+
+
+## P5 synchronization pass (source only)
+- Relay checks only the completed FIFO prefix, with no temporary fence vector. Global retirement order and copyback visibility are unchanged.
+- Dependency unions compact in place, preserving the owner distinction and retaining vector capacity.
+- With LARP_OVERDRIVE_SYNC=1, sustained submit registration contention parks on a condition variable after 64 spins; the final retire gate or saturated registration release wakes waiters. Existing atomic ordering and lifetime gates remain intact.
+- Optional LARP_OVERDRIVE_CARD_CLOCK=0 disables the four diagnostic GPU-clock workers and their extra queue signals. Default remains enabled. Clock-derived GPU busy telemetry is unavailable in this mode; compare external GPU measurements instead.
+- Out-of-order retirement, unlocking submission during unresolved dependencies, GPU dirty-byte compaction and speculative forwarding are not implemented: they require separate proof of visibility and ownership.
+- Regression tests added but not compiled or executed. No performance claim. Do not dispatch CI until explicitly requested.
