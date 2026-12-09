@@ -4268,7 +4268,24 @@ struct CardInflight {
 // under the submission lock.
 unsafe impl Send for CardWork {}
 
-static CARD_WORK: Mutex<Option<CardWork>> = Mutex::new(None);
+// Each GPU queue may own a separate compare/result/ticket workspace.
+static CARD_WORK: [Mutex<Option<CardWork>>; 2] = [const { Mutex::new(None) }; 2];
+static CARD_SPLIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn card_bank(queue: usize) -> usize {
+    if CARD_SPLIT.load(Ordering::Acquire) { queue } else { crate::queues::GRAPHICS }
+}
+
+fn split_card_requested() -> bool {
+    overdrive_sync() && !std::env::var_os("LARP_OVERDRIVE_SPLIT_COMPARE").is_some_and(|v| v == "0")
+}
+
+// Dense readback is the default for P6; zero suppression remains opt-in,
+// as dense buffers otherwise pay the mask and extra group barriers.
+fn sparse_readback() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| overdrive_sync() && std::env::var_os("LARP_OVERDRIVE_SPARSE_READBACK").is_some_and(|v| v == "1"))
+}
 
 pub(crate) fn root_param_constants(
     shader_register: u32,
@@ -4424,12 +4441,20 @@ void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex) {
     h ^= h >> 16;
     part[t] = h;
     GroupMemoryBarrierWithGroupSync();
+    // All lanes reach both barriers. Eight independent partial sums
+    // reduce the serial lane-0 work; uint addition wraps identically.
+    uint4 subtotal = uint4(0u, 0u, 0u, 0u);
+    if (t < 8u) {
+        [unroll]
+        for (uint i = 0u; i < 8u; ++i) subtotal += part[t + i * 8u];
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (t < 8u) part[t] = subtotal;
+    GroupMemoryBarrierWithGroupSync();
     if (t != 0u || group.x >= pieces) return;
     uint4 all = uint4(0u, 0u, 0u, 0u);
-    [loop]
-    for (uint i = 0u; i < 64u; i++) {
-        all += part[i];
-    }
+    [unroll]
+    for (uint i = 0u; i < 8u; ++i) all += part[i];
     uint hw = piece * 4u;
     if (compare != 0u) {
         uint4 old = uint4(hashes[hw], hashes[hw + 1u], hashes[hw + 2u], hashes[hw + 3u]);
@@ -4485,12 +4510,12 @@ fn inflight_fetch() -> bool {
 /// flight whose flagged pieces find no free slot lands the old way.
 const INFLIGHT_FETCH_BYTES: u64 = 64 << 20;
 const RESULT_DWORDS: u64 = (1 << 20) / 4;
-static RESULT_USED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static RESULT_USED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 fn overdrive_sync() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("LARP_OVERDRIVE_SYNC").is_some_and(|v| v == "1"))
 }
-fn results_low() -> bool { RESULT_USED.load(Ordering::Acquire) > RESULT_DWORDS / 2 }
+fn results_low(bank: usize) -> bool { RESULT_USED[bank].load(Ordering::Acquire) > RESULT_DWORDS / 2 }
 
 /// Monotonic FIFO reservations. Each range is contiguous, never straddles
 /// the physical end. Padding is charged until the reserving plan retires.
@@ -4741,6 +4766,7 @@ struct CardRange {
 
 /// What a submission does for copies in the card's memory.
 struct CardPlan {
+    bank: usize,
     ranges: Vec<CardRange>,
     /// The compare, run after the submission's lists.
     check: Option<ID3D12CommandList>,
@@ -5233,31 +5259,30 @@ pub(crate) fn inflight_raise(landed: u32, k: u32) -> u32 {
 /// 0xffff_ffff reads as [`INFLIGHT_NONE`]; a flagged piece that draws it
 /// copies nothing and its landing goes the old way, once every 2^32.
 fn inflight_tickets_landed(plans: &[&CardPlan]) {
-    let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(work) = work.as_mut() else {
-        return;
-    };
-    let dwords = (work.differs.2 / 4) as usize;
-    let Some(inflight) = work.inflight.as_mut() else {
-        return;
-    };
-    // SAFETY: the mapping of the tickets; these plans' fetches have run.
-    let table = unsafe { std::slice::from_raw_parts((inflight.table.1 as *const u32).add(1), dwords) };
-    for plan in plans.iter().filter(|p| p.inflight) {
-        for r in plan.ranges.iter().filter(|r| r.compared) {
-            for p in 0..r.span.pieces {
-                if let Some(&k) = table.get((r.at + p) as usize)
-                    && k != INFLIGHT_NONE
-                {
-                    inflight.landed = inflight_raise(inflight.landed, k);
+    for (bank, mutex) in CARD_WORK.iter().enumerate() {
+        let mut work = mutex.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(work) = work.as_mut() else { continue; };
+        let dwords = (work.differs.2 / 4) as usize;
+        let Some(inflight) = work.inflight.as_mut() else { continue; };
+        // SAFETY: each bank has its own ticket mapping, and plans retire in
+        // submission order within their bank.
+        let table = unsafe { std::slice::from_raw_parts((inflight.table.1 as *const u32).add(1), dwords) };
+        for plan in plans.iter().filter(|p| p.bank == bank && p.inflight) {
+            for r in plan.ranges.iter().filter(|r| r.compared) {
+                for p in 0..r.span.pieces {
+                    if let Some(&k) = table.get((r.at + p) as usize)
+                        && k != INFLIGHT_NONE
+                    {
+                        inflight.landed = inflight_raise(inflight.landed, k);
+                    }
                 }
             }
         }
-    }
-    // Every flight still to land was sent after these: what fetches the old
-    // way brought up to them concerns none of them.
-    if let Some(last) = plans.iter().map(|p| p.sent_as).max() {
-        inflight.brought.retain(|b| b.3 > last);
+        // The guest landing frontier remains global. Prune the same
+        // send-history prefix in both banks, not a per-bank maximum.
+        if let Some(last) = plans.iter().map(|p| p.sent_as).max() {
+            inflight.brought.retain(|b| b.3 > last);
+        }
     }
 }
 
@@ -5605,6 +5630,9 @@ struct Touch {
     held: FastSet<usize>,
     /// The host copies the compare in the card's memory reads.
     card: FastSet<usize>,
+    // Compare buffers are independent when their banks differ. Same
+    // shadow hash resources still require ordering across banks.
+    card_bank: Option<usize>,
     /// The host copies the fills of [`fill_late`] read in the preludes.
     fills: FastSet<usize>,
     /// The value of its host queue's fence signalled last before its
@@ -5662,6 +5690,7 @@ impl Touch {
         }
         t.fills.extend(noted.read.iter().copied());
         if let Some(plan) = card {
+            t.card_bank = Some(plan.bank);
             t.card.extend(plan.ranges.iter().map(|r| Arc::as_ptr(&r.shadow) as usize));
         }
         for ranges in t.reads.values_mut().chain(t.writes.values_mut()).chain(t.steps.values_mut()) {
@@ -5710,10 +5739,9 @@ struct Shared {
 /// - a host copy one writes that the other's layer copies on the card,
 ///   compare in the card's memory or fills on the card read;
 /// - a fill of one over a copy the other's compare reads;
-/// - two compares in the card's memory, whatever copies they read: the
-///   fetch behind a compare takes its tickets on the card in the order the
-///   lists run, and the landings count on that being the line's order
-///   ([`inflight_tickets_landed`]).
+/// - compares using the same result/ticket bank, or sharing a shadow's
+///   hash resource. Independent banks with disjoint shadows need no such
+///   cross-queue wait; each bank's tickets still retire in its own FIFO.
 ///
 /// Copies of memory the GPU owns and buffer objects both name are not a
 /// reason: in a list the layer neither copies into them nor moves them
@@ -5746,7 +5774,11 @@ fn meet(a: &Touch, b: &Touch) -> Shared {
             s.order = true;
         }
     }
-    if !a.card.is_empty() && !b.card.is_empty() {
+    if !a.card.is_empty() && !b.card.is_empty()
+        && (a.card_bank == b.card_bank
+            || a.card_bank.is_none() || b.card_bank.is_none()
+            || a.card.iter().any(|k| b.card.contains(k)))
+    {
         s.order = true;
     }
     s.held = a.held.iter().any(|k| b.names(*k)) || b.held.iter().any(|k| a.names(*k));
@@ -5812,6 +5844,10 @@ fn across(
             shared = fence;
             continue;
         };
+        if fence <= waited {
+            // A prior queue wait already orders everything through here.
+            continue;
+        }
         let s = meet(t, other);
         if s.order {
             shared = fence;
@@ -6318,7 +6354,7 @@ fn plan_card_order(runs: &[&HostList]) {
         return;
     }
     // The card copies go in a list of the card's own work.
-    let card = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+    let card = CARD_WORK[crate::queues::GRAPHICS].lock().unwrap_or_else(|e| e.into_inner()).is_some();
     let (written, by_copy, owners) = {
         let line = line();
         if line.written.is_empty() {
@@ -9038,19 +9074,37 @@ impl Host {
     /// card's memory only if it has.
     pub(crate) fn card_ready(&self) -> bool {
         static READY: OnceLock<bool> = OnceLock::new();
-        *READY.get_or_init(|| match self.make_card_work() {
-            Ok(work) => {
-                *CARD_WORK.lock().unwrap_or_else(|e| e.into_inner()) = Some(work);
-                true
+        *READY.get_or_init(|| {
+            let budget = inflight_bytes();
+            // Divide the existing ring budget, rather than allocating two
+            // full rings. Enable independent comparisons only if both
+            // fetch banks were successfully constructed.
+            if split_card_requested() && late() {
+                if let Ok(g) = self.make_card_work(budget / 2)
+                    && g.inflight.is_some()
+                    && let Ok(c) = self.make_card_work(budget / 2)
+                    && c.inflight.is_some()
+                {
+                    *CARD_WORK[crate::queues::GRAPHICS].lock().unwrap_or_else(|e| e.into_inner()) = Some(g);
+                    *CARD_WORK[crate::queues::COMPUTE].lock().unwrap_or_else(|e| e.into_inner()) = Some(c);
+                    CARD_SPLIT.store(true, Ordering::Release);
+                    return true;
+                }
             }
-            Err(e) => {
-                tracing::warn!(error = %e, "copies in the card's memory: off; the compare pass could not be made");
-                false
+            match self.make_card_work(budget) {
+                Ok(work) => {
+                    *CARD_WORK[crate::queues::GRAPHICS].lock().unwrap_or_else(|e| e.into_inner()) = Some(work);
+                    true
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "copies in the card's memory: off; the compare pass could not be made");
+                    false
+                }
             }
         })
     }
 
-    fn make_card_work(&self) -> windows::core::Result<CardWork> {
+    fn make_card_work(&self, fetch_budget: u64) -> windows::core::Result<CardWork> {
         use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
         use windows::Win32::Graphics::Direct3D::ID3DBlob;
         let mut code: Option<ID3DBlob> = None;
@@ -9115,18 +9169,18 @@ impl Host {
                 taken: 0,
                 results_ring: ResultRing::default(),
                 out: 0,
-                inflight: if inflight_fetch() { self.make_card_inflight(RESULTS) } else { None },
+                inflight: if inflight_fetch() { self.make_card_inflight(RESULTS, fetch_budget) } else { None },
             })
         }
     }
 
     /// [`CardInflight`] for `results` bytes of the compare's results; `None`
     /// (and the old fetch) if the shader or the memory cannot be had.
-    fn make_card_inflight(&self, results: u64) -> Option<CardInflight> {
+    fn make_card_inflight(&self, results: u64, fetch_budget: u64) -> Option<CardInflight> {
         use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
         use windows::Win32::Graphics::Direct3D::ID3DBlob;
         let made = (|| -> windows::core::Result<CardInflight> {
-            let fetch_source = if overdrive_sync() {
+            let fetch_source = if sparse_readback() {
                 format!("#define OVERDRIVE_SPARSE 1\n{CARD_FETCH}")
             } else { CARD_FETCH.to_owned() };
             let mut code: Option<ID3DBlob> = None;
@@ -9151,8 +9205,8 @@ impl Host {
             let (table, table_data) =
                 self.shared_buffer(Pool::ReadBack, 4 + results).ok_or_else(windows::core::Error::empty)?;
             name(&table, || "card fetch in flight: tickets".into());
-            let wanted=inflight_slots(inflight_bytes());
-            let stock=inflight_slots(INFLIGHT_FETCH_BYTES);
+            let wanted=inflight_slots(fetch_budget);
+            let stock=inflight_slots(fetch_budget.min(INFLIGHT_FETCH_BYTES));
             let (slots,(fetched,fetched_data))=self.shared_buffer(Pool::ReadBack,u64::from(wanted)*INFLIGHT_SLOT)
                 .map(|b|(wanted,b)).or_else(|| {
                     if wanted==stock{return None}
@@ -9209,7 +9263,7 @@ impl Host {
     /// `flown`: the submission is sent ahead with [`late`]. Its compare
     /// then stores the hashes it makes (see [`flagged_pieces`] and
     /// `crate::shadow`'s notes on the relay).
-    fn card_before(&self, _runs: &[&HostList], back: &[Declared], flown: bool) -> Option<CardPlan> {
+    fn card_before(&self, _runs: &[&HostList], back: &[Declared], flown: bool, queue: usize) -> Option<CardPlan> {
         let _zone = larp_tracy::zone!("card_before: copies in the card's memory up");
         use std::sync::Arc;
         // The ranges this submission's shaders may write, per copy in card memory.
@@ -9251,7 +9305,8 @@ impl Host {
         if declared.is_empty() && dirty.is_empty() && copies.is_empty() {
             return None;
         }
-        let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
+        let bank = card_bank(queue);
+        let mut work = CARD_WORK[bank].lock().unwrap_or_else(|e| e.into_inner());
         let work = work.as_mut()?;
         // A copy whose shader writes are declared for the first time gets
         // its bytes from before, whole.
@@ -9325,7 +9380,10 @@ impl Host {
             // Do not add two cross-API fence handoffs for trivial work.
             // All-or-stock: any unavailable mapping leaves the original pass.
             let pieces = hash_work.iter().flat_map(|(_,r)|r).map(|r|u64::from(r.pieces)).sum::<u64>();
-            let cuda_runs = if crate::overdrive_vram::available() && pieces >= 256 {
+            static CUDA_MIN_PIECES: OnceLock<u64> = OnceLock::new();
+            let cuda_min = *CUDA_MIN_PIECES.get_or_init(|| std::env::var("LARP_OVERDRIVE_CUDA_MIN_PIECES").ok()
+                .and_then(|v| v.parse().ok()).unwrap_or(1024).clamp(256, 65535));
+            let cuda_runs = if crate::overdrive_vram::available() && pieces >= cuda_min {
                 hash_work.iter().flat_map(|(shadow,runs)|runs.iter().map(|r|(*shadow,r)))
                     .map(|(shadow,r)|shadow.overdrive_hash_run(r)).collect::<Option<Vec<_>>>()
                     .filter(|r|!r.is_empty()&&r.len()<=4096)
@@ -9493,6 +9551,7 @@ impl Host {
         let held: Vec<Arc<crate::shadow::Shadow>> = copies.into_iter().flat_map(|c| [c.src, c.dst]).collect();
         drop(order);
         let mut plan = CardPlan {
+            bank,
             ranges: Vec::new(),
             check: None,
             _synced: dirty.into_iter().map(|(shadow, _)| shadow).chain(held).collect(),
@@ -9539,7 +9598,7 @@ impl Host {
         work.taken = at;
         plan.results_end = work.results_ring.head;
         if overdrive_sync() {
-            RESULT_USED.store(work.results_ring.used(), Ordering::Release);
+            RESULT_USED[bank].store(work.results_ring.used(), Ordering::Release);
         }
         if plan.ranges.iter().any(|r| r.compared) {
             let Some(check) = work.check.pop().or_else(|| self.own_pair()) else {
@@ -9631,11 +9690,12 @@ impl Host {
     /// With [`late`]: whether the compare's result area is half taken by
     /// plans in the air. It starts from the beginning only when no plan is
     /// out, so the caller lets the flights land first.
-    fn card_results_low(&self) -> bool {
+    fn card_results_low(&self, queue: usize) -> bool {
+        let bank = card_bank(queue);
         if overdrive_sync() {
-            return results_low();
+            return results_low(bank);
         }
-        CARD_WORK
+        CARD_WORK[bank]
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
@@ -9647,7 +9707,7 @@ impl Host {
     /// when nothing of ours is on the card, so the compare's results start
     /// from the beginning again.
     fn card_done(&self, plan: CardPlan) {
-        let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut work = CARD_WORK[plan.bank].lock().unwrap_or_else(|e| e.into_inner());
         let Some(work) = work.as_mut() else {
             return;
         };
@@ -9662,7 +9722,7 @@ impl Host {
             if work.out == 0 {
                 work.results_ring = ResultRing::default();
             }
-            RESULT_USED.store(work.results_ring.used(), Ordering::Release);
+            RESULT_USED[plan.bank].store(work.results_ring.used(), Ordering::Release);
         }
         // With the relay other plans may be on the card, their results
         // not read yet: the area starts again only when none is out.
@@ -9800,30 +9860,28 @@ impl Host {
             // fallback fetch, and never free a ticket before its last read.
             &plans[landed..]
         } else { plans };
-        let differs = {
-            let work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
-            work.as_ref().map(|work| (work.differs.1, (work.differs.2 / 4) as usize))
-        };
+        let mappings = CARD_WORK.each_ref().map(|mutex| {
+            let work = mutex.lock().unwrap_or_else(|e| e.into_inner());
+            work.as_ref().map(|w| (w.differs.1, (w.differs.2 / 4) as usize))
+        });
         let mut pieces: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize, u64)> = Vec::new();
         let mut total = 0u64;
-        if let Some((differs, dwords)) = differs {
-            // SAFETY: the mapping of the results. The compares of these
-            // plans have run, and their dwords are given to no other plan
-            // before these are done with (`card_done`).
-            let differs = unsafe { std::slice::from_raw_parts(differs as *const u32, dwords) };
+        {
             let mut seen = std::collections::HashSet::new();
             for plan in plans {
-                let flags: Vec<(usize, u32, bool)> = plan
-                    .ranges
-                    .iter()
-                    .flat_map(|r| {
-                        (0..r.span.pieces).map(move |p| {
-                            let flagged = !r.compared || differs.get((r.at + p) as usize).is_none_or(|&d| d != 0);
-                            (std::sync::Arc::as_ptr(&r.shadow) as usize, r.span.first + p, flagged)
-                        })
-                    })
-                    .collect();
-                let fetched = flagged_pieces(&flags);
+                let Some((address, dwords)) = mappings[plan.bank] else { continue; };
+                // SAFETY: this plan's compare ran and its reservation is
+                // not retired until card_done. The bank mapping is stable.
+                let differs = unsafe { std::slice::from_raw_parts(address as *const u32, dwords) };
+                let mut fetched = std::collections::HashSet::new();
+                for r in &plan.ranges {
+                    let copy = std::sync::Arc::as_ptr(&r.shadow) as usize;
+                    for p in 0..r.span.pieces {
+                        if !r.compared || differs.get((r.at + p) as usize).is_none_or(|&d| d != 0) {
+                            fetched.insert((copy, r.span.first + p));
+                        }
+                    }
+                }
                 for r in &plan.ranges {
                     let copy = std::sync::Arc::as_ptr(&r.shadow) as usize;
                     for p in 0..r.span.pieces {
@@ -9956,11 +10014,14 @@ impl Host {
         // (`relay_card_inflight`). Sends up to `after` are numbered, and the
         // submission numbered `after` may not have its lists on the queue
         // yet; every one before it has (the submission lock).
-        if inflight_fetch()
-            && after > 1
-            && let Some(inflight) = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|w| w.inflight.as_mut())
-        {
-            inflight.brought.extend(pieces.iter().map(|(shadow, lo, hi, _)| (shadow.clone(), *lo, *hi, after - 1)));
+        if inflight_fetch() && after > 1 {
+            // The fallback fetch may observe later flights on either queue.
+            // Both banks must retain its global send-order coverage.
+            for mutex in &CARD_WORK {
+                if let Some(inflight) = mutex.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|w| w.inflight.as_mut()) {
+                    inflight.brought.extend(pieces.iter().map(|(shadow, lo, hi, _)| (shadow.clone(), *lo, *hi, after - 1)));
+                }
+            }
         }
         let us = waiting.elapsed().as_micros() as u64;
         RELAY_STATS[3].fetch_add(us, Ordering::Relaxed);
@@ -10035,34 +10096,22 @@ impl Host {
         let mut pieces: Vec<Piece> = Vec::new();
         let mut prefix=0usize;
         {
-            let work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(work) = work.as_ref() else {
-                return 0;
-            };
-            let Some(inflight) = &work.inflight else {
-                return 0;
-            };
-            let dwords = (work.differs.2 / 4) as usize;
-            // SAFETY: the mappings of the results and the tickets. The
-            // compares and fetches of these plans have run, and their dwords
-            // are given to no other plan before these are done with
-            // (`card_done`).
-            let (differs, table) = unsafe {
-                (
-                    std::slice::from_raw_parts(work.differs.1 as *const u32, dwords),
-                    std::slice::from_raw_parts((inflight.table.1 as *const u32).add(1), dwords),
-                )
-            };
-            let slots = inflight.fetched.2;
             for plan in plans {
                 let checkpoint=pieces.len();
                 let complete=(||->bool {
-                if plan.ranges.is_empty() {
-                    return true;
-                }
-                if !plan.inflight || plan.ranges.iter().any(|r| !r.compared) {
-                    return false;
-                }
+                if plan.ranges.is_empty() { return true; }
+                if !plan.inflight || plan.ranges.iter().any(|r| !r.compared) { return false; }
+                let work = CARD_WORK[plan.bank].lock().unwrap_or_else(|e| e.into_inner());
+                let Some(work) = work.as_ref() else { return false; };
+                let Some(inflight) = &work.inflight else { return false; };
+                let dwords = (work.differs.2 / 4) as usize;
+                // SAFETY: this bank's compare and fetch completed. Its
+                // reservation is still owned by the plan being landed.
+                let (differs, table) = unsafe {
+                    (std::slice::from_raw_parts(work.differs.1 as *const u32, dwords),
+                     std::slice::from_raw_parts((inflight.table.1 as *const u32).add(1), dwords))
+                };
+                let slots = inflight.fetched.2;
                 // Pieces (copy, number) the compare flagged, with their ticket.
                 let mut tickets: std::collections::HashMap<(usize, u32), u32> = std::collections::HashMap::new();
                 for r in &plan.ranges {
@@ -10135,7 +10184,7 @@ impl Host {
         for (shadow, lo, hi, slot, offset, after) in &pieces {
             // SAFETY: the completed flight owns this fixed slot until its
             // ticket is retired; payload and mask lie inside its mapping.
-            let gpu = if overdrive_sync() {
+            let gpu = if sparse_readback() {
                 let payload = unsafe { std::slice::from_raw_parts(*slot as *const u8, INFLIGHT_PAYLOAD) };
                 let mask = unsafe { std::slice::from_raw_parts((*slot + INFLIGHT_PAYLOAD) as *const u32, INFLIGHT_MASK_BYTES / 4) };
                 sparse_piece(payload, mask, *offset, *offset + hi - lo, &mut sparse_scratch)
@@ -10338,7 +10387,7 @@ impl Host {
         if plan.ranges.is_empty() {
             return;
         }
-        let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut work = CARD_WORK[plan.bank].lock().unwrap_or_else(|e| e.into_inner());
         let Some(work) = work.as_mut() else {
             return;
         };
@@ -11450,12 +11499,12 @@ impl Host {
         // up ahead of the lists, and a compare of what the shaders may
         // write follows them in the same submission.
         let flown = late;
-        if flown && self.card_results_low() {
+        if flown && self.card_results_low(queue) {
             let settling = std::time::Instant::now();
             if overdrive_sync() {
                 // Read an atomic under the relay line lock, never CARD_WORK:
                 // card_before holds CARD_WORK while it may need the line.
-                relay_wait(WHY_MOST, |_| !results_low());
+                relay_wait(WHY_MOST, |_| !results_low(card_bank(queue)));
             } else {
                 self.settle(&mut submitted, WHY_MOST);
             }
@@ -11530,7 +11579,7 @@ impl Host {
         crate::sparse::send(self);
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
         let back = declared_writes(runs);
-        let card = self.card_before(runs, &back, flown);
+        let card = self.card_before(runs, &back, flown, queue);
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
         }
@@ -19915,5 +19964,37 @@ mod overdrive_p5_final_tests {
         assert_eq!(&got[96..], &[0xa5;32]);
         assert_eq!(sparse_piece(&data,&mask,65536,65552,&mut scratch), &[0xa5;16]);
         assert_eq!(sparse_piece(&data,&mask,64,128,&mut scratch), &[0;64]);
+    }
+}
+
+#[cfg(test)]
+mod overdrive_p6_tests {
+    use super::*;
+    #[test]
+    fn independent_compare_banks_order_only_shared_shadow_hashes() {
+        let mut g = Touch { card_bank: Some(0), ..Touch::default() };
+        let mut c = Touch { card_bank: Some(1), ..Touch::default() };
+        g.card.insert(11);
+        c.card.insert(22);
+        assert!(!meet(&g, &c).order);
+        c.card.insert(11);
+        assert!(meet(&g, &c).order);
+        c.card.remove(&11);
+        c.card_bank = Some(0);
+        assert!(meet(&g, &c).order);
+        c.card_bank = None;
+        assert!(meet(&g, &c).order);
+    }
+    #[test]
+    fn separate_result_rings_never_reclaim_each_others_reservations() {
+        let (mut g, mut c) = (ResultRing::default(), ResultRing::default());
+        assert_eq!(g.reserve(5, 16), Some(0));
+        assert_eq!(c.reserve(9, 16), Some(0));
+        g.retire(5);
+        assert_eq!(g.used(), 0);
+        assert_eq!(c.used(), 9);
+        assert_eq!(c.reserve(8, 16), None);
+        c.retire(9);
+        assert_eq!(c.used(), 0);
     }
 }
