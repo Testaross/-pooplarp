@@ -8779,7 +8779,7 @@ mod heap_pass_tests {
 }
 
 #[cfg(test)]
-mod tests {
+mod heap_picks_tests {
     use super::*;
 
     #[test]
