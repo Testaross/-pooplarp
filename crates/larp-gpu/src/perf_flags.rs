@@ -67,6 +67,17 @@ pub(crate) fn opt_skip_untouched_lists() -> bool {
     )
 }
 
+/// Experimental FIFO worker; explicitly enabled until runtime validation.
+#[inline]
+pub(crate) fn opt_async_submit() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_ASYNC_SUBMIT").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "ON"));
+        tracing::info!(on, "perf: async strict-FIFO submission worker (LARP_ASYNC_SUBMIT)");
+        on
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::flag_on;

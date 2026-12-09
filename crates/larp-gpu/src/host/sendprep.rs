@@ -320,6 +320,48 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) {
     }
 }
 
+/// Each group owns the detached host lists of one original title list.
+pub(crate) type DetachedGroup = (Vec<crate::list::Detached>, Vec<usize>);
+
+/// Rebase order indices without losing title-list ownership or duplicate order.
+pub(crate) fn join_detached(groups: impl IntoIterator<Item = DetachedGroup>) -> DetachedGroup {
+    let (mut lists, mut order) = (Vec::new(), Vec::new());
+    for (mut taken, indices) in groups {
+        let offset = lists.len();
+        lists.append(&mut taken);
+        order.extend(indices.into_iter().map(|i| offset + i));
+    }
+    (lists, order)
+}
+
+/// Worker-side variant of #3326. The caller already detached each title
+/// list before it could be reset. Plan against the current LINE, not against
+/// the stale snapshot that existed when the operation was queued.
+pub(crate) fn execute_detached(host: &super::Host, groups: Vec<DetachedGroup>, queue: usize) {
+    let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+    let bounds = {
+        let hosts: Vec<Vec<&super::HostList>> = groups.iter()
+            .map(|(lists, order)| order.iter().map(|&i| lists[i].host()).collect())
+            .collect();
+        if hosts.len() < 2 || !reaches_min_weight(&hosts) {
+            vec![0, hosts.len()]
+        } else {
+            let (written, by_copy) = {
+                let line = super::line();
+                (line.written.clone(), line.by_copy.clone())
+            };
+            let sums: Vec<Summary> = hosts.iter().map(|h| summary(h, Some((&written, &by_copy)))).collect();
+            plan_bounds(&sums)
+        }
+    };
+    let mut groups = groups.into_iter();
+    for pair in bounds.windows(2) {
+        let (taken, order) = join_detached(groups.by_ref().take(pair[1] - pair[0]));
+        host.execute_late_locked(&mut submitted, taken, order, queue, [0; 2]);
+    }
+    debug_assert!(groups.next().is_none());
+}
+
 #[cfg(test)]
 mod tests {
     use super::{K_COPY, K_REFRESH, Summary, page_align, plan_bounds};

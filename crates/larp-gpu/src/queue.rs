@@ -106,7 +106,7 @@ enum Held {
     /// host queue (`crate::queues`) the fence value from which the card has
     /// run what came before the bottom-of-pipe write that met a wait before
     /// it ([`value_met`]; 0: none).
-    Run(Vec<crate::list::Detached>, Vec<usize>, [u64; 2]),
+    Run(Vec<crate::list::Detached>, Vec<usize>, [u64; 2], Option<crate::host::ActiveGuard>),
     /// A signal of the queue's, due after what it holds before it.
     Signal(crate::fence::FenceRef, u64),
     /// A PIX marker/event operation ordered behind held waits/submissions.
@@ -256,6 +256,158 @@ fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+// Based on mariocjun's larpcity/larp#1959. Use v1.3's submission
+// registration tokens rather than guessing a future fence number.
+struct ComHold(usize);
+
+impl ComHold {
+    fn retain(this: This) -> Self {
+        if !this.is_null() {
+            object::add_ref(this);
+        }
+        Self(this as usize)
+    }
+
+    fn as_this(&self) -> This {
+        self.0 as This
+    }
+}
+
+impl Drop for ComHold {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            let this = self.as_this();
+            // SAFETY: this retained object has an IUnknown release slot.
+            unsafe {
+                let release: extern "system" fn(This) -> u32 =
+                    std::mem::transmute(*(*this).table().add(2));
+                release(this);
+            }
+        }
+    }
+}
+
+enum AsyncOp {
+    Submit {
+        queue: ComHold,
+        groups: Vec<crate::host::sendprep::DetachedGroup>,
+        lifetime: crate::host::ActiveGuard,
+    },
+    Signal(ComHold, ComHold, u64),
+    Wait(ComHold, ComHold, u64),
+    Barrier(std::sync::mpsc::SyncSender<()>),
+}
+
+// SAFETY: each Detached owns a closed, single-owner host list with
+// free-threaded D3D12 objects (as with the existing Idle and Flight).
+// ComHold retains the guest objects; ActiveGuard owns a registration token.
+unsafe impl Send for AsyncOp {}
+
+type AsyncSender = std::sync::mpsc::Sender<AsyncOp>;
+type AsyncReceiver = std::sync::mpsc::Receiver<AsyncOp>;
+
+static ASYNC_WORKER: std::sync::OnceLock<Option<AsyncSender>> = std::sync::OnceLock::new();
+thread_local! {
+    static ON_ASYNC_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn start_async_worker(
+    spawn: impl FnOnce(AsyncReceiver) -> std::io::Result<()>,
+) -> Option<AsyncSender> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    match spawn(rx) {
+        Ok(()) => Some(tx),
+        Err(e) => {
+            tracing::warn!(error = %e, "queues: FIFO worker unavailable; retaining synchronous submission");
+            None
+        }
+    }
+}
+
+fn async_sender() -> Option<&'static AsyncSender> {
+    if ON_ASYNC_WORKER.get() || !crate::perf_flags::opt_async_submit()
+        || !crate::host::late() || crate::host::host().is_none()
+    {
+        return None;
+    }
+    ASYNC_WORKER.get_or_init(|| {
+        start_async_worker(|rx| {
+            std::thread::Builder::new().name("larp-queue".into())
+                .spawn(move || async_worker(rx)).map(|_| ())
+        })
+    }).as_ref()
+}
+
+fn send_async(tx: &AsyncSender, op: AsyncOp) {
+    if tx.send(op).is_err() {
+        // The worker may already have accepted other GPU operations.
+        // Continuing synchronously would silently reorder or lose them.
+        crate::host::fail(format_args!("FIFO submission worker stopped"));
+    }
+}
+
+pub(crate) fn flush_async_if_external() {
+    if ON_ASYNC_WORKER.get() {
+        return;
+    }
+    let Some(Some(tx)) = ASYNC_WORKER.get() else { return };
+    let (done, ack) = std::sync::mpsc::sync_channel(0);
+    send_async(tx, AsyncOp::Barrier(done));
+    if ack.recv().is_err() {
+        crate::host::fail(format_args!("FIFO submission worker stopped before barrier"));
+    }
+}
+
+fn async_worker(rx: AsyncReceiver) {
+    ON_ASYNC_WORKER.set(true);
+    crate::host::frame_thread();
+    while let Ok(op) = rx.recv() {
+        match op {
+            AsyncOp::Submit { queue, groups, lifetime } => {
+                submit_detached(queue.as_this(), groups, lifetime);
+            }
+            AsyncOp::Signal(queue, fence, value) => {
+                let _ = signal_inner(queue.as_this(), fence.as_this(), value);
+            }
+            AsyncOp::Wait(queue, fence, value) => {
+                wait_inner(queue.as_this(), fence.as_this(), value);
+            }
+            AsyncOp::Barrier(done) => { let _ = done.send(()); }
+        }
+    }
+}
+
+fn submit_detached(
+    this: This,
+    groups: Vec<crate::host::sendprep::DetachedGroup>,
+    lifetime: crate::host::ActiveGuard,
+) {
+    let Some(host) = crate::host::host() else {
+        let (lists, order) = crate::host::sendprep::join_detached(groups);
+        crate::list::recycle(lists, &order);
+        return;
+    };
+    let mut held = lock(&queue(this).held);
+    if held.is_empty() {
+        drop(held);
+        crate::host::sendprep::execute_detached(host, groups, crate::queues::for_kind(queue(this).kind));
+        // Drop only after every split group has been submitted. The stock
+        // window stamps retirements at the last actual submission number.
+        drop(lifetime);
+    } else {
+        let (lists, order) = crate::host::sendprep::join_detached(groups);
+        // Keep the token even when handing work to an unmet guest wait.
+        // It drops after execution (or cancellation), not at FIFO dequeue.
+        held.push(Held::Run(lists, order, [0; 2], Some(lifetime)));
+        drop(held);
+        let mut waiting = lock(&WAITING);
+        if !waiting.contains(&(this as usize)) {
+            waiting.push(this as usize);
+        }
+    }
+    release_held(false, Releaser::Queue);
+}
+
 // Queues wait for fences, and a list is cut into host lists at its waits
 // for memory values (`crate::list::cut`): a queue runs a submission part by
 // part ([`submit_cut`]), standing at each wait until the value is in
@@ -353,7 +505,7 @@ fn submit_cut(this: This, lists: &[This]) {
             let mut held = lock(&queue(this).held);
             for (waits, taken, order) in parts {
                 held.extend(waits.into_iter().map(Held::Value));
-                held.push(Held::Run(taken, order, [0; 2]));
+                held.push(Held::Run(taken, order, [0; 2], None));
             }
         }
         let mut waiting = lock(&WAITING);
@@ -421,7 +573,7 @@ fn drain_held_with(all: bool, mut on_pix: impl FnMut(&Queue, PixOp)) {
                         // The part behind the wait goes behind the write
                         // that meets it, on whichever host queue.
                         if let Some(after) = met
-                            && let Some(Held::Run(_, _, behind)) = held.iter_mut().find(|h| matches!(h, Held::Run(..)))
+                            && let Some(Held::Run(_, _, behind, _)) = held.iter_mut().find(|h| matches!(h, Held::Run(..)))
                         {
                             for (b, a) in behind.iter_mut().zip(after) {
                                 *b = (*b).max(a);
@@ -440,7 +592,7 @@ fn drain_held_with(all: bool, mut on_pix: impl FnMut(&Queue, PixOp)) {
                             }
                         }
                     }
-                    Held::Run(lists, order, after) => {
+                    Held::Run(lists, order, after, _queued_lifetime) => {
                         // Diagnostics: the fed heap's check names the
                         // lists a released part (`crate::heapfeed::Released`).
                         #[cfg(feature = "diagnostics")]
@@ -617,7 +769,7 @@ pub(crate) fn held_report() -> Vec<String> {
                 )
             }
             Some(Held::Value(wait)) => format!("{wait:?} (in memory now: {:?})", wait.now()),
-            Some(Held::Run(_, order, _)) => format!("a submission of {} lists", order.len()),
+            Some(Held::Run(_, order, _, _)) => format!("a submission of {} lists", order.len()),
             Some(Held::Signal(fence, value)) => format!("a signal of the fence {:#x} to {value}", fence.addr()),
             Some(Held::Pix(op)) => match op {
                 PixOp::SetMarker(name) => format!("a PIX marker ({name})"),
@@ -777,12 +929,28 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
             lists.iter().flat_map(|&l| crate::list::host_parts(l)),
         );
         if !this.is_null() {
+            if let Some(tx) = async_sender() {
+                // Cut lists and repeated title pointers retain the original
+                // synchronous detach_parts semantics; do not guess their boundaries.
+                let simple = lists.iter().enumerate().all(|(i, &l)| l.is_null()
+                    || (!crate::list::cut_list(l) && !lists[..i].contains(&l)));
+                if simple {
+                    let lifetime = crate::host::enter_submit_guard();
+                    let groups = lists.iter().copied().filter(|l| !l.is_null())
+                        .map(|l| crate::list::detach(std::slice::from_ref(&l))).collect();
+                    crate::dlssfg::submitted(lists);
+                    send_async(tx, AsyncOp::Submit { queue: ComHold::retain(this), groups, lifetime });
+                    return;
+                }
+            }
+            flush_async_if_external();
             submit_cut(this, lists);
             return;
         }
+        flush_async_if_external();
         let kept = hold(this, || {
             let (taken, order) = crate::list::detach(lists);
-            Held::Run(taken, order, [0; 2])
+            Held::Run(taken, order, [0; 2], None)
         });
         // Diagnostics: the order submissions are made in, next to the
         // commands of the frame's `ops` file (which are in recording order).
@@ -879,6 +1047,9 @@ fn emit_pix_op(q: &Queue, op: PixOp) {
 }
 
 fn apply_pix_marker(this: This, marker: crate::pix::DecodedMarker) {
+    if crate::pix::forward_enabled() {
+        flush_async_if_external();
+    }
     apply_pix_marker_with(this, marker, crate::pix::forward_enabled(), emit_pix_op);
 }
 
@@ -961,6 +1132,15 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Signal);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Signal);
     crate::framewaits::signalled(fence as usize, value);
+    if let Some(tx) = async_sender() {
+        send_async(tx, AsyncOp::Signal(ComHold::retain(this), ComHold::retain(fence), value));
+        return S_OK;
+    }
+    flush_async_if_external();
+    signal_inner(this, fence, value)
+}
+
+fn signal_inner(this: This, fence: This, value: u64) -> HRESULT {
     // A queue that waits signals after what it holds.
     if hold(this, || Held::Signal(crate::fence::FenceRef::retain(fence), value)) {
         return S_OK;
@@ -986,6 +1166,18 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
     }
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Wait);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Wait);
+    if !this.is_null() {
+        if let Some(tx) = async_sender() {
+            send_async(tx, AsyncOp::Wait(ComHold::retain(this), ComHold::retain(fence), value));
+            return S_OK;
+        }
+    }
+    flush_async_if_external();
+    wait_inner(this, fence, value);
+    S_OK
+}
+
+fn wait_inner(this: This, fence: This, value: u64) {
     if !this.is_null() {
         let now = crate::fence::value(fence);
         // Whether the title uses this at all (the first calls).
@@ -1028,7 +1220,6 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
         }
     }
     let _ = (this, value);
-    S_OK
 }
 /// Ticks per second of GPU timestamps (see [`Written::GpuTimestamp`]).
 extern "system" fn timestamp_frequency(_: This, out: *mut u64) -> HRESULT {
@@ -1179,6 +1370,9 @@ extern "system" fn present(
     larp_tracy::title_thread_name("title: presents");
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Present);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Present);
+    // Keep ON_PRESENT, FG bookkeeping, and capture on the original title
+    // thread. Drain FIFO first instead of moving those hooks onto the worker.
+    flush_async_if_external();
     #[cfg(feature = "diagnostics")]
     crate::copystat::present_begins();
     #[cfg(feature = "diagnostics")]
@@ -1417,6 +1611,30 @@ static NEWER_FUNCTIONS: Table<38> = Table(queue_table(true));
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn async_spawn_failure_does_not_publish_sender() {
+        let worker = start_async_worker(|_rx| Err(std::io::Error::other("injected spawn failure")));
+        assert!(worker.is_none());
+    }
+
+    #[test]
+    fn fifo_barriers_acknowledge_in_order() {
+        let (tx, rx) = std::sync::mpsc::channel::<AsyncOp>();
+        let (a, ra) = std::sync::mpsc::sync_channel(1);
+        let (b, rb) = std::sync::mpsc::sync_channel(1);
+        assert!(tx.send(AsyncOp::Barrier(a)).is_ok());
+        assert!(tx.send(AsyncOp::Barrier(b)).is_ok());
+        for _ in 0..2 {
+            if let AsyncOp::Barrier(done) = rx.recv().unwrap() {
+                done.send(()).unwrap();
+            } else {
+                panic!("unexpected queue operation");
+            }
+        }
+        assert!(ra.try_recv().is_ok());
+        assert!(rb.try_recv().is_ok());
+    }
 
     const SRGB: u32 = 0; // DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
 

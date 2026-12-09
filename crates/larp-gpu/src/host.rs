@@ -318,7 +318,7 @@ impl Drop for DisarmRegisteringOnDrop {
     }
 }
 
-struct ActiveGuard {
+pub(crate) struct ActiveGuard {
     token: Option<u64>,
 }
 
@@ -408,7 +408,7 @@ fn run_retire_after_zero_reg_hook() {
     }
 }
 
-fn enter_submit_guard() -> ActiveGuard {
+pub(crate) fn enter_submit_guard() -> ActiveGuard {
     let mut spins = 0u32;
     let token = loop {
         let cur = REGISTERING.load(Ordering::SeqCst);
@@ -7234,6 +7234,7 @@ pub(crate) fn settle_now(why: usize) {
     if !late() {
         return;
     }
+    crate::queue::flush_async_if_external();
     let Some(host) = host() else {
         return;
     };
