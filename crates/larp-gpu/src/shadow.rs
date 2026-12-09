@@ -189,6 +189,8 @@ struct Card {
     /// first declared for the copy, and compared with the card's side, on
     /// the card, after each submission that declares some.
     before: Mutex<Option<ID3D12Resource>>,
+    cuda_data: std::sync::OnceLock<Option<crate::overdrive_vram::Mapping>>,
+    cuda_hash: std::sync::OnceLock<Option<crate::overdrive_vram::Mapping>>,
     /// Offsets of the copy whose bytes changed on the CPU's side and have
     /// not gone to the card's side yet.
     dirty: Mutex<Vec<(usize, usize)>>,
@@ -312,7 +314,7 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
         return None;
     }
-    let buffer = host.uav_buffer(crate::hostmem::Pool::Copies, size);
+    let buffer = host.overdrive_card_buffer(crate::hostmem::Pool::Copies, size);
     if buffer.is_none() {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
     }
@@ -3207,6 +3209,18 @@ impl Shadow {
         Some((&card.staging, before, card.size))
     }
 
+    /// Cached, shared VRAM imports. All flights keep the Shadow alive.
+    pub(crate) fn overdrive_hash_run(&self, span: &CardSpan) -> Option<crate::overdrive_vram::Run> {
+        let card = self.card.as_ref()?;
+        let host = host()?;
+        let data = card.cuda_data.get_or_init(|| crate::overdrive_vram::Mapping::new(&host.device, &self.buffer)).as_ref()?;
+        let hash = card.cuda_hash.get_or_init(|| {
+            let before = card.before.lock().unwrap_or_else(|e| e.into_inner());
+            crate::overdrive_vram::Mapping::new(&host.device, before.as_ref()?)
+        }).as_ref()?;
+        crate::overdrive_vram::Run::new(data, hash, span, card.size)
+    }
+
     /// Shader writes are declared for a copy in the card's memory: makes
     /// its "before" twin with `make` (bytes to buffer) if it has none.
     /// Whether one was made now: the caller fills it, whole, from the
@@ -4711,6 +4725,8 @@ fn mirrored(start: u64, len: u64) -> Option<Shadow> {
             let card = Card {
                 staging: buffer,
                 before: Mutex::default(),
+                cuda_data: std::sync::OnceLock::new(),
+                cuda_hash: std::sync::OnceLock::new(),
                 dirty: Mutex::default(),
                 sent: Mutex::default(),
                 size,

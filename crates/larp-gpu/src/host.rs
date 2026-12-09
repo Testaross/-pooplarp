@@ -9235,7 +9235,7 @@ impl Host {
         let mut whole: Vec<Arc<crate::shadow::Shadow>> = Vec::new();
         for (shadow, _) in &declared {
             if shadow.card_make_before(|size| {
-                let before = self.uav_buffer(Pool::Copies, crate::shadow::card_hash_bytes(size))?;
+                let before = self.overdrive_card_buffer(Pool::Copies, crate::shadow::card_hash_bytes(size))?;
                 name(&before, || "title buffer on the card, hashes of its pieces".into());
                 Some(before)
             }) {
@@ -9276,6 +9276,70 @@ impl Host {
                 fail(format_args!("no host list to bring host copies in the card's memory up to date"));
             };
             let (allocator, list) = &sync;
+            // Build a single ordered, non-overlapping set of hash pieces for
+            // each shadow. Repeated/overlapping dirty byte ranges must not
+            // produce concurrent CUDA stores to the same hash dword.
+            let hash_work: Vec<_> = dirty.iter().filter_map(|(shadow, ranges)| {
+                let (_, before, _) = shadow.card_sides()?;
+                before?;
+                let mut runs = if whole.iter().any(|s| Arc::ptr_eq(s, shadow)) {
+                    vec![shadow.card_run(0, usize::MAX)]
+                } else {
+                    ranges.iter().map(|&(a,b)| shadow.card_run(a,b)).collect::<Vec<_>>()
+                };
+                runs.sort_unstable_by_key(|r| r.first);
+                let mut joined: Vec<crate::shadow::CardSpan> = Vec::new();
+                for run in runs {
+                    if let Some(last) = joined.last_mut()
+                        && last.skew == run.skew && run.first <= last.first + last.pieces {
+                        last.pieces = (last.first + last.pieces).max(run.first + run.pieces) - last.first;
+                    } else { joined.push(run); }
+                }
+                CARD_PASSES[0].fetch_add(joined.len() as u64, Ordering::Relaxed);
+                CARD_PASSES[1].fetch_add(joined.iter().map(|r| u64::from(r.pieces)).sum::<u64>(), Ordering::Relaxed);
+                Some((shadow,joined))
+            }).collect();
+            // Do not add two cross-API fence handoffs for trivial work.
+            // All-or-stock: any unavailable mapping leaves the original pass.
+            let pieces = hash_work.iter().flat_map(|(_,r)|r).map(|r|u64::from(r.pieces)).sum::<u64>();
+            let cuda_runs = if crate::overdrive_vram::available() && pieces >= 256 {
+                hash_work.iter().flat_map(|(shadow,runs)|runs.iter().map(|r|(*shadow,r)))
+                    .map(|(shadow,r)|shadow.overdrive_hash_run(r)).collect::<Option<Vec<_>>>()
+                    .filter(|r|!r.is_empty()&&r.len()<=4096)
+            } else {None};
+            let record_hashes = |list: &ID3D12GraphicsCommandList| {
+                // SAFETY: the list is recording, all resources are kept in
+                // the plan, and the stock GPU states are established by the
+                // upload list (or COMMON promotion in a fallback list).
+                unsafe {
+                    for (shadow, runs) in &hash_work {
+                        let Some((_, before, size)) = shadow.card_sides() else {
+                            continue;
+                        };
+                        let Some(before) = before else {
+                            continue;
+                        };
+                        // No twin (it cost the card the copy's size again,
+                        // 399 MB in one run): `before` holds a 128-bit hash
+                        // of each 64 KiB piece. The pieces just sent up are
+                        // hashed again, all of them the first time; the
+                        // compare after the lists hashes the declared
+                        // pieces and flags those whose hash is another.
+                        list.SetComputeRootSignature(&work.root);
+                        list.SetPipelineState(&work.pso);
+                        list.SetComputeRootShaderResourceView(1, shadow.buffer.GetGPUVirtualAddress());
+                        list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
+                        list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
+
+                        for run in runs {
+                            let constants = [run.first, run.skew, size as u32, run.pieces, 0, 0];
+                            list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+                            list.Dispatch(run.pieces, 1, 1);
+                        }
+                    }
+
+                }
+            };
             // SAFETY: the list's last run finished (it ran ahead of a
             // submission that was waited for, and came back after that);
             // live buffers, and the ranges lie in them.
@@ -9304,44 +9368,15 @@ impl Host {
                             barriers.push(transition(
                                 &shadow.buffer,
                                 D3D12_RESOURCE_STATE_COPY_DEST,
-                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                if cuda_runs.is_some() { D3D12_RESOURCE_STATE_COMMON }
+                                else { D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE },
                             ));
                         }
                     }
                     if !barriers.is_empty() {
                         list.ResourceBarrier(&barriers);
                     }
-                    for (shadow, ranges) in &dirty {
-                        let Some((_, before, size)) = shadow.card_sides() else {
-                            continue;
-                        };
-                        let Some(before) = before else {
-                            continue;
-                        };
-                        // No twin (it cost the card the copy's size again,
-                        // 399 MB in one run): `before` holds a 128-bit hash
-                        // of each 64 KiB piece. The pieces just sent up are
-                        // hashed again, all of them the first time; the
-                        // compare after the lists hashes the declared
-                        // pieces and flags those whose hash is another.
-                        list.SetComputeRootSignature(&work.root);
-                        list.SetPipelineState(&work.pso);
-                        list.SetComputeRootShaderResourceView(1, shadow.buffer.GetGPUVirtualAddress());
-                        list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
-                        list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
-                        let runs: Vec<crate::shadow::CardSpan> = if whole.iter().any(|s| Arc::ptr_eq(s, shadow)) {
-                            vec![shadow.card_run(0, usize::MAX)]
-                        } else {
-                            ranges.iter().map(|&(a, b)| shadow.card_run(a, b)).collect()
-                        };
-                        CARD_PASSES[0].fetch_add(runs.len() as u64, Ordering::Relaxed);
-                        CARD_PASSES[1].fetch_add(runs.iter().map(|r| u64::from(r.pieces)).sum::<u64>(), Ordering::Relaxed);
-                        for run in runs {
-                            let constants = [run.first, run.skew, size as u32, run.pieces, 0, 0];
-                            list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
-                            list.Dispatch(run.pieces, 1, 1);
-                        }
-                    }
+                    if cuda_runs.is_none() { record_hashes(list); }
                     crate::cardzones::layer_close(list);
                     crate::submitzones::host(|| -> windows::core::Result<()> {
                         list.Close()?;
@@ -9356,6 +9391,41 @@ impl Host {
             }
             self.card_sent(crate::queues::GRAPHICS);
             used.push((false, sync));
+            if let Some(runs) = cuda_runs {
+                // The upload list is on the graphics queue. Its writes are
+                // ordered before CUDA; the queue's wait orders every later
+                // D3D12 use, including sends_signal and the stock posthash.
+                let result = unsafe { crate::overdrive_vram::submit(&self.queues[crate::queues::GRAPHICS], &runs) };
+                if result == 1 {
+                    static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                    let n = COUNT.fetch_add(1, Ordering::Relaxed);
+                    if n == 0 || n % 256 == 0 {
+                        tracing::info!(batches=n+1,pieces,"overdrive: shared VRAM CUDA prehash queued");
+                    }
+                } else if result == 0 {
+                    // CUDA declined or drained all work. Hashing is
+                    // idempotent, and buffer COMMON states promote as usual.
+                    let Some(fallback) = work.sync.pop().or_else(|| self.own_pair()) else {
+                        fail(format_args!("no list for CUDA prehash fallback"));
+                    };
+                    let (alloc,list)=&fallback;
+                    let ran=unsafe {
+                        (|| -> windows::core::Result<()> {
+                            alloc.Reset()?;
+                            list.Reset(alloc,None)?;
+                            record_hashes(list);
+                            list.Close()?;
+                            self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                            Ok(())
+                        })()
+                    };
+                    if let Err(e)=ran{fail(format_args!("CUDA prehash fallback: {e}"))}
+                    self.card_sent(crate::queues::GRAPHICS);
+                    used.push((false,fallback));
+                } else {
+                    fail(format_args!("CUDA prehash could not establish safe GPU retirement"));
+                }
+            }
         }
         // Behind the send-up, in a list of their own (every buffer starts
         // it in the common state and is in one state there: a copy's
@@ -18184,6 +18254,22 @@ impl Host {
     /// (`crate::hostmem`).
     #[track_caller]
     pub(crate) fn uav_buffer(&self, pool: Pool, size: u64) -> Option<ID3D12Resource> {
+        self.uav_buffer_flags(pool, size, D3D12_HEAP_FLAG_NONE)
+    }
+
+    /// Only card shadow data and its hash table are candidates for CUDA
+    /// imports. No change to any other allocations, or to the default path.
+    pub(crate) fn overdrive_card_buffer(&self, pool: Pool, size: u64) -> Option<ID3D12Resource> {
+        if crate::overdrive_vram::available() {
+            if let Some(b) = self.uav_buffer_flags(pool, size, D3D12_HEAP_FLAG_SHARED) {
+                return Some(b);
+            }
+        }
+        self.uav_buffer(pool, size)
+    }
+
+    #[track_caller]
+    fn uav_buffer_flags(&self, pool: Pool, size: u64, flags: D3D12_HEAP_FLAGS) -> Option<ID3D12Resource> {
         crate::made::at("card buffer", size);
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
@@ -18210,7 +18296,7 @@ impl Host {
         let made = unsafe {
             self.device.CreateCommittedResource(
                 &heap,
-                D3D12_HEAP_FLAG_NONE,
+                flags,
                 &desc,
                 D3D12_RESOURCE_STATE_COMMON,
                 None,

@@ -808,6 +808,32 @@ enum Job {
     Created,
 }
 
+/// Bounded write-behind memory, including a job already on the writer.
+/// Never block the submit/compiler workers on disk. A skipped entry simply
+/// remains uncached, not an invalid pipeline. Opt-in for low RAM machines.
+static WRITE_BUDGET: Mutex<(u64,u64)> = Mutex::new((0,0));
+static WRITE_SKIPPED: AtomicU64 = AtomicU64::new(0);
+fn writer_cap() -> Option<u64> {
+    static CAP: OnceLock<Option<u64>>=OnceLock::new();
+    *CAP.get_or_init(||std::env::var("LARP_OVERDRIVE_BLOB_QUEUE_MB").ok()
+        .and_then(|s|s.parse::<u64>().ok()).filter(|&n|n>0).map(|n|n.clamp(16,4096)<<20))
+}
+fn reserve_write(bytes:u64)->bool{
+    let mut b=WRITE_BUDGET.lock().unwrap_or_else(|e|e.into_inner());
+    if let Some(cap)=writer_cap(){
+        if b.0.saturating_add(bytes)>cap || b.1>=1024 {
+            let n=WRITE_SKIPPED.fetch_add(1,Relaxed);
+            if n==0||n%1024==0 {tracing::warn!(queued_bytes=b.0,skipped=n+1,"overdrive: pipeline cache writer bounded; uncached blobs will be rebuilt later")}
+            return false;
+        }
+    }
+    b.0=b.0.saturating_add(bytes);b.1+=1;true
+}
+fn release_write(bytes:u64){
+    let mut b=WRITE_BUDGET.lock().unwrap_or_else(|e|e.into_inner());
+    b.0=b.0.saturating_sub(bytes);b.1=b.1.saturating_sub(1);
+}
+
 /// Publishes the blob for this process and, when scoped, for later runs;
 /// with no folder for them, retained in process within a cap ([`retain`]).
 fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
@@ -817,6 +843,8 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
         retain(&mut pending, &mut retained, name, blob, store.retained_cap);
         return;
     };
+    let bytes=blob.len() as u64;
+    if !reserve_write(bytes){return}
     pending.insert(name.to_owned(), blob.clone());
     COUNTS.queue_peak.fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
     if !send(Job::Entry {
@@ -828,6 +856,7 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
     }) {
         pending.remove(name);
         COUNTS.queue.fetch_sub(1, Relaxed);
+        release_write(bytes);
     }
 }
 
@@ -849,6 +878,7 @@ fn forget(pending: &Pending, name: &str, blob: &Arc<[u8]>) {
         pending.remove(name);
     }
     COUNTS.queue.fetch_sub(1, Relaxed);
+    release_write(blob.len() as u64);
 }
 
 /// Sends `job` to the writer, started on first use; whether it went.

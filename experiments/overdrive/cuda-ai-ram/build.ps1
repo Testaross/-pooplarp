@@ -8,9 +8,9 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'CPU reference compilation failed' }
     & .\reference_test.exe
     if ($LASTEXITCODE -ne 0) { throw 'CPU reference tests failed' }
-    & nvcc.exe -std=c++17 -O3 -arch=sm_89 --cudart static -Xcompiler /EHsc overdrive_examples.cu live_bounds.cu -o overdrive_examples.exe
+    & nvcc.exe -std=c++17 -O3 -arch=sm_89 --cudart static -Xcompiler /EHsc overdrive_examples.cu live_bounds.cu live_vram.cu -o overdrive_examples.exe
     if ($LASTEXITCODE -ne 0) { throw 'CUDA compilation failed' }
-    & nvcc.exe -std=c++17 -O3 -arch=sm_89 --cudart static -Xcompiler /EHsc --shared live_bounds.cu -o overdrive_live_cuda.dll
+    & nvcc.exe -std=c++17 -O3 -arch=sm_89 --cudart static -Xcompiler /EHsc --shared live_bounds.cu live_vram.cu -o overdrive_live_cuda.dll
     if ($LASTEXITCODE -ne 0) { throw 'Live CUDA DLL compilation failed' }
     if (!$CompileOnly) {
         & .\overdrive_examples.exe

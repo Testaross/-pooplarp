@@ -9,3 +9,8 @@ LARP_OVERDRIVE_CUDA_SCAN=1 enables exact batched comparison in live shadow::find
 
 ## v1.3.0 P2
 Based on official Windows v1.3.0 f2d29fea plus main integration 9135afc8 (NVIDIA USER_ZERO fix #2811, tiled shadow IR #432). Live exact compare now uses 128-bit aligned loads and byte tails; bounded staging remains, not zero-copy. No FPS claim without hardware testing. Retain cache folder; v1.3.0 migrates old shader keys once. The existing AI discovery instrumentation remains diagnostic only.
+
+## P3 source development (not compiled)
+- LARP_OVERDRIVE_CUDA_VRAM=1 opts into sharing only device-local card shadow data and hash tables. CUDA imports the existing committed resources, retains mappings with Shadows, and replaces eligible upload prehash passes (>=256 pieces) using a shared D3D12 fence and one CUDA stream. No upload of the data into a second CUDA buffer. The existing D3D12 posthash and sparse readback are unchanged. Stock fallback is used if any mapping is unavailable, and only after safe retirement if a submission fails. This is an existing GPU workload, not a new CPU offload; no performance gain has been measured. Fence handoff and hash equivalence require real hardware validation before enabling for gameplay. The opt-in path has a fail-closed no-progress watchdog.
+- LARP_OVERDRIVE_BLOB_QUEUE_MB=128 optionally caps pipeline writer backlog to 128 MiB and 1024 jobs. Overflow skips persistence only; it may cost recompilation on the next run. Runtime Overdrive toggles no longer change the warm manifest environment identity.
+- Original P2 CPU scan, RAM reclaim, Nerr, AI stack sampler and v1.3.0 shader fixes remain. No release or CI run requested for this development branch.
