@@ -19,3 +19,6 @@ Hardware gate: vram_interop_test.exe compares live shared-resource CUDA hash out
 
 ## P3 synchronization pass (source only)
 LARP_OVERDRIVE_SYNC=1 enables FIFO compare-result reservations, partial backpressure waits instead of draining all flights, dependency-range stale waits with conservative recheck, and successful-prefix in-flight landing before fallback. LARP_OVERDRIVE_INFLIGHT_MB=256 requests a larger sparse-fetch ring (power of two slots, stock fallback, allocation-time RAM reserve). Both are optional. No known frame-time improvement is claimed until A/B hardware tests. Track WHY_STALE, WHY_MOST, relay fetch waits, overflow count, native FPS and RAM availability. All existing CUDA/AI changes retained. No compilation requested.
+
+## P4 build candidate
+Targeted unresolved memory-label waits, contiguous fallback copy commands, dirty-ticket-only lookup, single-pass AVX2 merge masks, immediate staged-CUDA rejection bypass and two-warp CUDA hash reduction. Existing P3 experimental paths are still opt-in. No blind resource fence removal or speculative chained forwarding, since bindless visibility and guest CPU writes are not fully tracked. No GPU dirty-byte compaction yet: the existing VRAM hash baseline is not a full byte snapshot. The standalone hardware test is a gate before gameplay, not run on hosted CI. No frame-time claim.

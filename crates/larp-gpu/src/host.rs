@@ -7204,8 +7204,26 @@ pub(crate) fn late_met(wait: &crate::list::ValueWait) -> Option<[u64; 2]> {
             return None;
         }
     }
-    settle_now(WHY_VALUE);
-    wait.met().then_some([0; 2])
+    if overdrive_sync() {
+        // Do not drain unrelated flights for an unresolved memory label.
+        // Preserve the submission lock used by settle_now: no new writes
+        // can join while the relevant producer/landing is being waited for.
+        let host = host()?;
+        let locking = crate::submitzones::within(crate::submitzones::Kind::Lock);
+        let _submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        drop(locking);
+        let end=address.saturating_add(bytes);
+        let overlaps=|at:usize,n:usize| at<end && address<at.saturating_add(n);
+        relay_wait(WHY_VALUE, |line| {
+            !touches(&line.written,address,end)
+                && !line.in_hand.iter().any(|(at,_,n)|overlaps(*at,*n))
+                && !line.line.iter().any(|item| matches!(item,Late::Write(at,_,n,_) if overlaps(*at,*n)))
+        });
+        wait.met().then_some([0;2])
+    } else {
+        settle_now(WHY_VALUE);
+        wait.met().then_some([0; 2])
+    }
 }
 
 /// Settles the flights in the air, if any ([`Host::settle`]), for reason
@@ -9382,6 +9400,10 @@ impl Host {
                     .map(|(shadow,r)|shadow.overdrive_hash_run(r)).collect::<Option<Vec<_>>>()
                     .filter(|r|!r.is_empty()&&r.len()<=4096)
             } else {None};
+            // Own references rather than borrow CardWork across free-list mutation.
+            let root=work.root.clone();
+            let pso=work.pso.clone();
+            let result_gpu=unsafe{work.differs.0.GetGPUVirtualAddress()};
             let record_hashes = |list: &ID3D12GraphicsCommandList| {
                 // SAFETY: the list is recording, all resources are kept in
                 // the plan, and the stock GPU states are established by the
@@ -9400,11 +9422,11 @@ impl Host {
                         // hashed again, all of them the first time; the
                         // compare after the lists hashes the declared
                         // pieces and flags those whose hash is another.
-                        list.SetComputeRootSignature(&work.root);
-                        list.SetPipelineState(&work.pso);
+                        list.SetComputeRootSignature(&root);
+                        list.SetPipelineState(&pso);
                         list.SetComputeRootShaderResourceView(1, shadow.buffer.GetGPUVirtualAddress());
                         list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
-                        list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
+                        list.SetComputeRootUnorderedAccessView(3, result_gpu);
 
                         for run in runs {
                             let constants = [run.first, run.skew, size as u32, run.pieces, 0, 0];
@@ -9952,8 +9974,20 @@ impl Host {
             (|| -> windows::core::Result<u64> {
                 allocator.Reset()?;
                 list.Reset(&allocator, None)?;
-                for (shadow, lo, hi, at) in &pieces {
-                    list.CopyBufferRegion(&buffer, *at, &shadow.buffer, *lo as u64, (*hi - *lo) as u64);
+                let mut i=0;
+                while i<pieces.len() {
+                    let (shadow,lo,hi,at)=&pieces[i];
+                    let mut end=*hi;
+                    let mut j=i+1;
+                    if overdrive_sync() {
+                        while let Some((next,a,b,out))=pieces.get(j) {
+                            if !std::sync::Arc::ptr_eq(shadow,next) || *a!=end
+                                || *out!=*at+(end-*lo) as u64 {break}
+                            end=*b;j+=1;
+                        }
+                    }
+                    list.CopyBufferRegion(&buffer,*at,&shadow.buffer,*lo as u64,(end-*lo) as u64);
+                    i=j;
                 }
                 list.Close()?;
                 let lists = [Some(list.cast::<ID3D12CommandList>()?)];
@@ -10106,7 +10140,6 @@ impl Host {
                 }
                 // Pieces (copy, number) the compare flagged, with their ticket.
                 let mut tickets: std::collections::HashMap<(usize, u32), u32> = std::collections::HashMap::new();
-                let mut flags: Vec<(usize, u32, bool)> = Vec::new();
                 for r in &plan.ranges {
                     let copy = Arc::as_ptr(&r.shadow) as usize;
                     for p in 0..r.span.pieces {
@@ -10124,16 +10157,14 @@ impl Host {
                             }
                             tickets.insert((copy, r.span.first + p), entry);
                         }
-                        flags.push((copy, r.span.first + p, flag != 0));
                     }
                 }
-                let fetched = flagged_pieces(&flags);
                 let mut seen = std::collections::HashSet::new();
                 for r in &plan.ranges {
                     let copy = Arc::as_ptr(&r.shadow) as usize;
                     for p in 0..r.span.pieces {
                         let piece = r.span.first + p;
-                        if !fetched.contains(&(copy, piece)) {
+                        if !tickets.contains_key(&(copy, piece)) {
                             continue;
                         }
                         let (lo, hi) = r.shadow.card_piece(&r.span, p);
@@ -11358,7 +11389,9 @@ impl Host {
                         crate::watch::ask_once(ranges);
                         // Changed journals/plans may expose a new dependency.
                         // Preserve the conservative full settle if still unsure.
-                        if stale_under_flights(runs).is_some() || (recheck_plan() && late_blocked(runs).is_some()) {
+                        let still_stale=stale_under_flights(runs).is_some();
+                        recheck_plan();
+                        if still_stale || late_blocked(runs).is_some() {
                             self.settle(&mut submitted, WHY_STALE);
                             crate::watch::ask_once(ranges);
                         }

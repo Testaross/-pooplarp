@@ -112,8 +112,18 @@ __global__ void prehash(Batch batch) {
     }
     h=mul(xorv(h,shr(h,16)),splat(0x85EBCA6Bu));h=add(h,rot1(h));
     h=mul(xorv(h,shr(h,13)),splat(0xC2B2AE35u));h=add(h,rot2(h));h=xorv(h,shr(h,16));
-    __shared__ uint4 part[64];part[t]=h;__syncthreads();
-    if(t==0){uint4 all=splat(0);for(unsigned i=0;i<64;++i)all=add(all,part[i]);q.hash[piece]=all;}
+    // Two warp reductions replace 64 serial shared-memory reads by lane 0.
+    // Modular u32 addition is associative, so hashes remain bit-exact.
+    for(unsigned offset=16;offset;offset>>=1){
+        h.x+=__shfl_down_sync(0xffffffffu,h.x,offset);
+        h.y+=__shfl_down_sync(0xffffffffu,h.y,offset);
+        h.z+=__shfl_down_sync(0xffffffffu,h.z,offset);
+        h.w+=__shfl_down_sync(0xffffffffu,h.w,offset);
+    }
+    __shared__ uint4 sums[2];
+    if((t&31u)==0)sums[t>>5]=h;
+    __syncthreads();
+    if(t==0)q.hash[piece]=add(sums[0],sums[1]);
 }
 bool valid(const Run& r){
     if(!r.data||!r.hash||!r.data->ptr||!r.hash->ptr||!r.pieces||

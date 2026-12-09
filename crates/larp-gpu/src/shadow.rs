@@ -1364,59 +1364,40 @@ fn changed_runs_scalar(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
 #[target_feature(enable = "avx2")]
 unsafe fn changed_runs_avx2(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
     use std::arch::x86_64::{__m256i, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8};
-
-    let n = now.len().min(was.len());
-    let now_ptr = now.as_ptr();
-    let was_ptr = was.as_ptr();
-    let mut runs = Vec::new();
-    let mut i = 0;
-    while i < n {
-        // Skip equal bytes 32 at a time using AVX2 unaligned loads.
-        while i + 32 <= n {
-            // SAFETY: i + 32 <= n <= now.len(), was.len(), and _mm256_loadu_si256
-            // permits arbitrary byte alignment.
-            let eq = unsafe {
-                let a = _mm256_loadu_si256(now_ptr.add(i) as *const __m256i);
-                let b = _mm256_loadu_si256(was_ptr.add(i) as *const __m256i);
-                _mm256_movemask_epi8(_mm256_cmpeq_epi8(a, b)) as u32
-            };
-            if eq == u32::MAX {
-                i += 32;
-            } else {
-                i += (!eq).trailing_zeros() as usize;
-                break;
-            }
+    let n=now.len().min(was.len());
+    let mut runs=Vec::new();
+    let mut open:Option<usize>=None;
+    let mut at=0;
+    // One vector comparison per block, including float-like sparse changes.
+    // Keep an open run across vector boundaries; never include equal bytes.
+    while at+32<=n {
+        let mut mask=unsafe {
+            let a=_mm256_loadu_si256(now.as_ptr().add(at) as *const __m256i);
+            let b=_mm256_loadu_si256(was.as_ptr().add(at) as *const __m256i);
+            !(_mm256_movemask_epi8(_mm256_cmpeq_epi8(a,b)) as u32)
+        };
+        if let Some(first)=open.take() {
+            let count=mask.trailing_ones() as usize;
+            if count==32 {open=Some(first);at+=32;continue}
+            runs.push((first,at+count-first));
+            mask &= !((1u32<<count)-1);
         }
-        while i + 8 <= n && now[i..i + 8] == was[i..i + 8] {
-            i += 8;
+        while mask!=0 {
+            let first=mask.trailing_zeros() as usize;
+            let count=(mask>>first).trailing_ones() as usize;
+            let end=first+count;
+            if end==32 {open=Some(at+first);break}
+            runs.push((at+first,count));
+            mask &= !((1u32<<end)-1);
         }
-        while i < n && now[i] == was[i] {
-            i += 1;
-        }
-        if i >= n {
-            break;
-        }
-        let first = i;
-        // Skip differing bytes 32 at a time using AVX2 unaligned loads.
-        while i + 32 <= n {
-            // SAFETY: i + 32 <= n <= now.len(), was.len().
-            let eq = unsafe {
-                let a = _mm256_loadu_si256(now_ptr.add(i) as *const __m256i);
-                let b = _mm256_loadu_si256(was_ptr.add(i) as *const __m256i);
-                _mm256_movemask_epi8(_mm256_cmpeq_epi8(a, b)) as u32
-            };
-            if eq == 0 {
-                i += 32;
-            } else {
-                i += eq.trailing_zeros() as usize;
-                break;
-            }
-        }
-        while i < n && now[i] != was[i] {
-            i += 1;
-        }
-        runs.push((first, i - first));
+        at+=32;
     }
+    while at<n {
+        if now[at]!=was[at] {if open.is_none(){open=Some(at)}}
+        else if let Some(first)=open.take(){runs.push((first,at-first))}
+        at+=1;
+    }
+    if let Some(first)=open{runs.push((first,n-first))}
     runs
 }
 

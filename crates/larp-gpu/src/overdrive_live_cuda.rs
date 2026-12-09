@@ -78,7 +78,8 @@ struct Calibration { warm: u32, good: u32, cpu_ns: u128, gpu_ns: u128, rejected:
 static SCAN_CAL: std::sync::Mutex<Calibration> = std::sync::Mutex::new(Calibration {
     warm: 0, good: 0, cpu_ns: 0, gpu_ns: 0, rejected: false, active: false, calls: 0,
 });
-pub(crate) fn scan_enabled() -> bool { scan_mode() != 0 }
+static SCAN_REJECTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(crate) fn scan_enabled() -> bool { scan_mode() != 0 && !SCAN_REJECTED.load(Ordering::Relaxed) }
 fn scan_mode() -> u8 {
     *SCAN_MODE.get_or_init(|| match std::env::var("LARP_OVERDRIVE_CUDA_SCAN").as_deref() {
         Ok("1") => 1, Ok("force") => 2, _ => 0,
@@ -106,7 +107,7 @@ pub(crate) unsafe fn scan(inputs: &[ScanInput]) -> Option<Vec<u32>> {
     let mut cal = SCAN_CAL.try_lock().ok()?;
     if cal.rejected { return None; }
     let Some(f) = *SCAN_FN.get_or_init(load_scan) else {
-        cal.rejected = true;
+        cal.rejected = true; SCAN_REJECTED.store(true, Ordering::Relaxed);
         eprintln!("overdrive CUDA scan: DLL/symbol unavailable; CPU retained");
         return None;
     };
@@ -117,7 +118,7 @@ pub(crate) unsafe fn scan(inputs: &[ScanInput]) -> Option<Vec<u32>> {
     let ok = unsafe { f(luid.LowPart,luid.HighPart,inputs.as_ptr(),inputs.len() as u32,result.as_mut_ptr()) };
     let gpu = t.elapsed().as_nanos();
     if ok != 1 || result.iter().any(|&v| v > 1) {
-        cal.rejected = true;
+        cal.rejected = true; SCAN_REJECTED.store(true, Ordering::Relaxed);
         eprintln!("overdrive CUDA scan: failure; CPU retained");
         return None;
     }
@@ -133,7 +134,7 @@ pub(crate) unsafe fn scan(inputs: &[ScanInput]) -> Option<Vec<u32>> {
         }).collect();
         let cpu_time = t.elapsed().as_nanos();
         if cpu != result {
-            cal.rejected = true;
+            cal.rejected = true; SCAN_REJECTED.store(true, Ordering::Relaxed);
             eprintln!("overdrive CUDA scan: parity mismatch; CPU retained");
             return Some(cpu);
         }
@@ -145,13 +146,14 @@ pub(crate) unsafe fn scan(inputs: &[ScanInput]) -> Option<Vec<u32>> {
                 // CPU work automatically. Force is experimental, not a speed claim.
                 cal.active = mode == 2 || cal.gpu_ns * 5 < cal.cpu_ns * 4;
                 cal.rejected = !cal.active;
+                if cal.rejected { SCAN_REJECTED.store(true, Ordering::Relaxed); }
                 eprintln!("overdrive CUDA scan: calibrated active={} CPU={}us GPU={}us (8 batches; includes staging)",
                     cal.active, cal.cpu_ns / 1000, cal.gpu_ns / 1000);
             }
             return Some(cpu);
         }
         if mode == 1 && gpu * 5 >= cpu_time * 4 {
-            cal.active = false; cal.rejected = true;
+            cal.active = false; cal.rejected = true; SCAN_REJECTED.store(true, Ordering::Relaxed);
             eprintln!("overdrive CUDA scan: periodic timing lost margin; CPU retained");
             return Some(cpu);
         }
