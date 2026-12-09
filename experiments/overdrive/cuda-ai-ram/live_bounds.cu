@@ -64,7 +64,7 @@ extern "C" __declspec(dllexport) int overdrive_compare_bounds(
  // one bounded pair of persistent staging buffers, one launch per batch.
  struct ScanInput { const uint8_t* now; const uint8_t* old; uint32_t len; };
  struct ScanRange { uint32_t off,len; };
- constexpr unsigned SCAN_CAP=2u<<20, SCAN_COUNT=256;
+ constexpr unsigned SCAN_CAP=(2u<<20)+4096, SCAN_COUNT=256;
  struct ScanState {
     std::mutex mutex; bool failed=false; int device=-1;
     uint32_t low=0; int32_t high=0; cudaStream_t stream=nullptr;
@@ -74,7 +74,17 @@ extern "C" __declspec(dllexport) int overdrive_compare_bounds(
  static ScanState scan;
  __global__ void scan_pages(const uint8_t* a,const uint8_t* b,const ScanRange* ranges,uint32_t* flags){
     auto r=ranges[blockIdx.x];unsigned changed=0;
-    for(unsigned i=threadIdx.x;i<r.len;i+=blockDim.x)changed|=(a[r.off+i]!=b[r.off+i]);
+    // Each range starts on a 16-byte boundary. Compare 128 bits per
+    // load with a scalar tail; no overread of partial pieces.
+    const auto* va=reinterpret_cast<const uint4*>(a+r.off);
+    const auto* vb=reinterpret_cast<const uint4*>(b+r.off);
+    unsigned words=r.len/16;
+    for(unsigned i=threadIdx.x;i<words;i+=blockDim.x){
+        uint4 x=va[i],y=vb[i];
+        changed|=(x.x^y.x)|(x.y^y.y)|(x.z^y.z)|(x.w^y.w);
+    }
+    for(unsigned i=words*16+threadIdx.x;i<r.len;i+=blockDim.x)
+        changed|=(a[r.off+i]!=b[r.off+i]);
     int any=__syncthreads_or(changed!=0);
     if(threadIdx.x==0)flags[blockIdx.x]=any!=0;
  }
@@ -85,8 +95,9 @@ extern "C" __declspec(dllexport) int overdrive_compare_bounds(
       if(!guard.owns_lock()||scan.failed||!input||!flags||!count||count>SCAN_COUNT)return 0;
       unsigned total=0;
       for(unsigned i=0;i<count;++i){
-        if(!input[i].now||!input[i].old||!input[i].len||input[i].len>65536||input[i].len>SCAN_CAP-total)return 0;
-        total+=input[i].len;
+        unsigned padded=(input[i].len+15u)&~15u;
+        if(!input[i].now||!input[i].old||!input[i].len||input[i].len>65536||padded>SCAN_CAP-total)return 0;
+        total+=padded;
       }
       auto fail=[](){scan.failed=true;if(scan.stream)cudaStreamSynchronize(scan.stream);return 0;};
       if(scan.device<0){
@@ -110,7 +121,7 @@ extern "C" __declspec(dllexport) int overdrive_compare_bounds(
       if(cudaSetDevice(scan.device)!=cudaSuccess)return fail();
       unsigned at=0;
       for(unsigned i=0;i<count;++i){auto r=input[i];scan.hr[i]={at,r.len};
-        std::memcpy(scan.host+at,r.now,r.len);std::memcpy(scan.host+SCAN_CAP+at,r.old,r.len);at+=r.len;}
+        std::memcpy(scan.host+at,r.now,r.len);std::memcpy(scan.host+SCAN_CAP+at,r.old,r.len);at+=(r.len+15u)&~15u;}
       if(cudaMemcpyAsync(scan.now,scan.host,total,cudaMemcpyHostToDevice,scan.stream)!=cudaSuccess ||
          cudaMemcpyAsync(scan.old,scan.host+SCAN_CAP,total,cudaMemcpyHostToDevice,scan.stream)!=cudaSuccess ||
          cudaMemcpyAsync(scan.dr,scan.hr,count*sizeof(ScanRange),cudaMemcpyHostToDevice,scan.stream)!=cudaSuccess)return fail();

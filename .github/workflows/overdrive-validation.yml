@@ -1,4 +1,4 @@
-name: Overdrive v1.2.5 Windows validation
+name: Overdrive v1.3.0 P2 Windows validation
 
 on:
   push:
@@ -65,7 +65,7 @@ jobs:
       - name: Upload build and replacement shaders
         uses: actions/upload-artifact@v4
         with:
-          name: overdrive-v1.2.5-windows-${{ github.sha }}
+          name: overdrive-v1.3.0-p2-windows-${{ github.sha }}
           if-no-files-found: error
           path: |
             target/release/larp.exe
