@@ -8402,7 +8402,11 @@ impl Host {
             }
             if let Some((queued, _buffer)) = heap {
                 for q in queued {
-                    if q.arena.is_none() {
+                    if q.inplace {
+                        if !retired_up.iter().any(|b| b.as_raw() == q.buffer.as_raw()) {
+                            retired_up.push(q.buffer);
+                        }
+                    } else if q.arena.is_none() {
                         retired_bytes = retired_bytes.saturating_add(q.len as usize);
                         retired_up.push(q.buffer);
                     }
