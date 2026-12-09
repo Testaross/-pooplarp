@@ -1326,7 +1326,90 @@ fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     stats::timed(Phase::Inflate, || inflate_into(source, out))
 }
 
+/// `LARP_INFLATE`: `libdeflate` / `1` / unset (default ON) uses libdeflate 1.27
+/// whole-buffer SIMD inflate; `0` / `off` / `zlib` / `zlib_rs` uses `zlib_rs`;
+/// `check` runs both and logs any byte mismatch.
+fn inflate_mode() -> u8 {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let m = match std::env::var("LARP_INFLATE")
+            .ok()
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            None | Some("") | Some("1") | Some("on") | Some("libdeflate") => 1,
+            Some("check") => 2,
+            Some("0") | Some("off") | Some("zlib") | Some("zlib_rs") => 0,
+            Some(other) => {
+                tracing::warn!("dstorage: unknown LARP_INFLATE={other}; using libdeflate");
+                1
+            }
+        };
+        if m != 0 {
+            tracing::info!(
+                mode = if m == 1 { "libdeflate" } else { "check" },
+                "dstorage: zlib streams inflated with libdeflate 1.27 (LARP_INFLATE)"
+            );
+        }
+        m
+    })
+}
+
 fn inflate_into(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+    match inflate_mode() {
+        0 => inflate_zlib(source, out),
+        1 => inflate_libdeflate(source, out),
+        _ => {
+            let r = inflate_zlib(source, out);
+            thread_local! {
+                static OTHER: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+            }
+            static DIFFS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            OTHER.with_borrow_mut(|other| {
+                other.clear();
+                other.resize(out.len(), 0);
+                let s = inflate_libdeflate(source, other);
+                let same = match (&r, &s) {
+                    (Ok(n), Ok(m)) => n == m && out[..*n] == other[..*m],
+                    (Err(_), Err(_)) => true,
+                    _ => false,
+                };
+                if !same && DIFFS.fetch_add(1, Ordering::Relaxed) < 8 {
+                    tracing::error!(
+                        source = source.len(),
+                        room = out.len(),
+                        zlib_rs = ?r,
+                        libdeflate = ?s,
+                        "dstorage (LARP_INFLATE=check): libdeflate and zlib_rs differ"
+                    );
+                }
+            });
+            r
+        }
+    }
+}
+
+fn inflate_libdeflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+    thread_local! {
+        static D: std::cell::RefCell<Option<larp_deflate::Decompressor>> = const { std::cell::RefCell::new(None) };
+    }
+    D.with_borrow_mut(|d| {
+        if d.is_none() {
+            *d = larp_deflate::Decompressor::new();
+        }
+        let Some(d) = d.as_mut() else {
+            tracing::debug!("dstorage: libdeflate: no decompressor");
+            return Err(INVALID_DATA);
+        };
+        d.zlib(source, out).map_err(|e| {
+            tracing::debug!(result = e.0, "dstorage: zlib stream (libdeflate)");
+            INVALID_DATA
+        })
+    })
+}
+
+fn inflate_zlib(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     thread_local! {
         static INFLATE: std::cell::RefCell<zlib_rs::Inflate> =
             std::cell::RefCell::new(zlib_rs::Inflate::new(true, 15));
