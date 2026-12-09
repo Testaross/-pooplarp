@@ -4417,6 +4417,8 @@ struct CardWork {
     /// The dwords of `differs` taken by plans whose results were not read
     /// yet.
     taken: u32,
+    /// P3: logical head/tail; physical offsets wrap only between ranges.
+    results_ring: ResultRing,
     /// Plans made and not done with (`Host::card_done`).
     out: u32,
     /// The fetch inside flights ([`inflight_fetch`]), if it is on and was
@@ -4669,6 +4671,69 @@ fn inflight_fetch() -> bool {
 /// ([`inflight_fetch`]): 64 MiB, 1,024 slots ([`inflight_slots`]). A
 /// flight whose flagged pieces find no free slot lands the old way.
 const INFLIGHT_FETCH_BYTES: u64 = 64 << 20;
+const RESULT_DWORDS: u64 = (1 << 20) / 4;
+static RESULT_USED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+fn overdrive_sync() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_OVERDRIVE_SYNC").is_some_and(|v| v == "1"))
+}
+fn results_low() -> bool { RESULT_USED.load(Ordering::Acquire) > RESULT_DWORDS / 2 }
+
+/// Monotonic FIFO reservations. Each range is contiguous, never straddles
+/// the physical end. Padding is charged until the reserving plan retires.
+#[derive(Default)]
+struct ResultRing { head:u64, tail:u64 }
+impl ResultRing {
+    fn used(&self)->u64 {self.head-self.tail}
+    fn reserve(&mut self,n:u32,cap:u64)->Option<u32>{
+        let n=u64::from(n);
+        if n==0||n>cap{return None}
+        let pos=self.head%cap;
+        let pad=if pos+n>cap{cap-pos}else{0};
+        if self.used().checked_add(pad)?.checked_add(n)?>cap{return None}
+        let begin=self.head.checked_add(pad)?;
+        let end=begin.checked_add(n)?;
+        self.head=end;
+        Some((begin%cap) as u32)
+    }
+    fn retire(&mut self,end:u64){
+        assert!(end>=self.tail && end<=self.head,"out-of-order result retirement");
+        self.tail=end;
+    }
+}
+/// Extra readback RAM is a deliberate opt-in, with an allocation-time
+/// physical RAM check and a stock-sized fallback. Never change a live ring.
+fn inflight_bytes()->u64{
+    let requested=std::env::var("LARP_OVERDRIVE_INFLIGHT_MB").ok()
+        .and_then(|s|s.parse::<u64>().ok()).unwrap_or(64).clamp(64,256);
+    let extra=(requested-64)<<20;
+    if extra!=0 && available_physical_ram().is_some_and(|free|
+        free >= (2u64<<30).saturating_add(extra).saturating_add(host_ram_floor_mb()<<20)) {
+        requested<<20
+    } else {INFLIGHT_FETCH_BYTES}
+}
+#[cfg(test)]
+mod overdrive_result_ring_tests {
+    use super::*;
+    #[test] fn wrap_never_overwrites_live_ranges(){
+        let mut r=ResultRing::default();
+        assert_eq!(r.reserve(6,16),Some(0));let a=r.head;
+        assert_eq!(r.reserve(6,16),Some(6));let b=r.head;
+        assert_eq!(r.reserve(5,16),None);
+        r.retire(a);
+        assert_eq!(r.reserve(5,16),Some(0));let c=r.head;
+        assert_eq!(r.used(),15);
+        assert_eq!(r.reserve(2,16),None);
+        r.retire(b);assert_eq!(r.used(),9);
+        r.retire(c);assert_eq!(r.used(),0);
+    }
+    #[test] fn refused_reservation_does_not_move_head(){
+        let mut r=ResultRing::default();
+        assert_eq!(r.reserve(17,16),None);assert_eq!(r.head,0);
+        assert_eq!(r.reserve(16,16),Some(0));assert_eq!(r.reserve(1,16),None);
+        r.retire(16);assert_eq!(r.reserve(16,16),Some(0));
+    }
+}
 
 /// A slot of [`CARD_FETCH`]: a 64 KiB piece as the compare cuts it, widened
 /// to 16 bytes at both ends (one more 16-byte step where the copy does not
@@ -4821,6 +4886,8 @@ struct CardPlan {
     /// The `CardInflight::landed` its [`CARD_FETCH`] was told: which of its
     /// tickets got a slot ([`inflight_gets_slot`]).
     inflight_landed: u32,
+    /// End of this plan's reservation, including any wrap padding.
+    results_end: u64,
 }
 
 /// What made a copy or fill step (`Step::Copy`, `Step::Fill`), for the
@@ -6951,7 +7018,7 @@ fn blocked_by(
 /// may write and that the title wrote since it was last copied. The
 /// refresh leaves ranges shaders are writing alone (`Shadow::update`), so
 /// the title's bytes there would reach the card a submission late.
-fn stale_under_flights(runs: &[&HostList]) -> bool {
+fn stale_under_flights(runs: &[&HostList]) -> Option<Vec<(usize,usize)>> {
     use std::sync::Arc;
     // Per copy, the span of what is refreshed (a flush brings that much
     // up to date at most).
@@ -6981,7 +7048,11 @@ fn stale_under_flights(runs: &[&HostList]) -> bool {
     // runs go up to copies in the card's memory, each a copy of its own
     // there.
     let mut runs_left = 512;
-    spans.iter().any(|(shadow, from, to)| shadow.merge_under_writes(*from, *to - *from, &mut runs_left))
+    if spans.iter().any(|(shadow, from, to)| shadow.merge_under_writes(*from, *to - *from, &mut runs_left)) {
+        // Include all refreshed spans, not just the first failed merge.
+        // A later span may need a wait that we haven't attempted yet.
+        Some(spans.into_iter().map(|(_,a,b)|(a,b)).collect())
+    } else { None }
 }
 
 /// A fence signal on a queue ([`late`]): goes behind the flights in the
@@ -9097,6 +9168,7 @@ impl Host {
                 differs: (differs, data as usize, RESULTS),
                 fetched: None,
                 taken: 0,
+                results_ring: ResultRing::default(),
                 out: 0,
                 inflight: if inflight_fetch() { self.make_card_inflight(RESULTS) } else { None },
             })
@@ -9128,13 +9200,16 @@ impl Host {
                 )?;
             }
             let code = code.ok_or_else(windows::core::Error::empty)?;
-            let slots = inflight_slots(INFLIGHT_FETCH_BYTES);
             let (table, table_data) =
                 self.shared_buffer(Pool::ReadBack, 4 + results).ok_or_else(windows::core::Error::empty)?;
             name(&table, || "card fetch in flight: tickets".into());
-            let fetched_bytes = u64::from(slots) * INFLIGHT_SLOT;
-            let (fetched, fetched_data) =
-                self.shared_buffer(Pool::ReadBack, fetched_bytes).ok_or_else(windows::core::Error::empty)?;
+            let wanted=inflight_slots(inflight_bytes());
+            let stock=inflight_slots(INFLIGHT_FETCH_BYTES);
+            let (slots,(fetched,fetched_data))=self.shared_buffer(Pool::ReadBack,u64::from(wanted)*INFLIGHT_SLOT)
+                .map(|b|(wanted,b)).or_else(|| {
+                    if wanted==stock{return None}
+                    self.shared_buffer(Pool::ReadBack,u64::from(stock)*INFLIGHT_SLOT).map(|b|(stock,b))
+                }).ok_or_else(windows::core::Error::empty)?;
             name(&fetched, || "card fetch in flight: pieces".into());
             // SAFETY: the mapping holds the counter; nothing of ours ran
             // on the card with it yet.
@@ -9476,6 +9551,7 @@ impl Host {
             sent_as,
             inflight: false,
             inflight_landed: 0,
+            results_end: work.results_ring.head,
         };
         // Each byte once, as the copy-back joins the declared ranges. The
         // results go behind those of plans still in the air.
@@ -9495,20 +9571,27 @@ impl Host {
                 let Some(span) = shadow.card_span(from, to) else {
                     continue;
                 };
-                let compared = twin && u64::from(at + span.pieces) * 4 <= work.differs.2;
+                let result_at = if !twin { None } else if overdrive_sync() {
+                    work.results_ring.reserve(span.pieces, work.differs.2 / 4)
+                } else if (u64::from(at) + u64::from(span.pieces)) * 4 <= work.differs.2 {
+                    let here = at;
+                    at += span.pieces;
+                    Some(here)
+                } else { None };
                 plan.ranges.push(CardRange {
                     shadow: shadow.clone(),
                     declared: (from, to),
                     span,
-                    at,
-                    compared,
+                    at: result_at.unwrap_or(0),
+                    compared: result_at.is_some(),
                 });
-                if compared {
-                    at += span.pieces;
-                }
             }
         }
         work.taken = at;
+        plan.results_end = work.results_ring.head;
+        if overdrive_sync() {
+            RESULT_USED.store(work.results_ring.used(), Ordering::Release);
+        }
         if plan.ranges.iter().any(|r| r.compared) {
             let Some(check) = work.check.pop().or_else(|| self.own_pair()) else {
                 fail(format_args!("no host list for the compare of host copies in the card's memory"));
@@ -9600,6 +9683,9 @@ impl Host {
     /// plans in the air. It starts from the beginning only when no plan is
     /// out, so the caller lets the flights land first.
     fn card_results_low(&self) -> bool {
+        if overdrive_sync() {
+            return results_low();
+        }
         CARD_WORK
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -9620,6 +9706,15 @@ impl Host {
             if check { work.check.push(list) } else { work.sync.push(list) }
         }
         work.out = work.out.saturating_sub(1);
+        if overdrive_sync() {
+            // Relay lands plans in submission order, after all reads of
+            // their flags/tickets. The result reservation has no other user.
+            work.results_ring.retire(plan.results_end);
+            if work.out == 0 {
+                work.results_ring = ResultRing::default();
+            }
+            RESULT_USED.store(work.results_ring.used(), Ordering::Release);
+        }
         // With the relay other plans may be on the card, their results
         // not read yet: the area starts again only when none is out.
         if !late() || work.out == 0 {
@@ -9748,13 +9843,15 @@ impl Host {
     /// only a landing that cannot take them from there fetches, as here.
     fn relay_card_back(&self, plans: &[&CardPlan], fetch: &mut Option<RelayFetch>) {
         let _zone = larp_tracy::zone!("relay: card copies back");
-        if inflight_fetch() {
+        let plans = if inflight_fetch() {
             let landed = self.relay_card_inflight(plans);
             inflight_tickets_landed(plans);
-            if landed {
-                return;
-            }
-        }
+            if landed == plans.len() { return; }
+            // Merge an intact prefix from its own flight slots, then fetch
+            // only the suffix. Never merge an older slot after a newer
+            // fallback fetch, and never free a ticket before its last read.
+            &plans[landed..]
+        } else { plans };
         let differs = {
             let work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
             work.as_ref().map(|work| (work.differs.1, (work.differs.2 / 4) as usize))
@@ -9972,18 +10069,19 @@ impl Host {
     /// shortcut: all or nothing per landing, and a plan whose pieces overflow
     /// the slots lands the old way for all its pieces, not only the ones
     /// left out.
-    fn relay_card_inflight(&self, plans: &[&CardPlan]) -> bool {
+    fn relay_card_inflight(&self, plans: &[&CardPlan]) -> usize {
         let _zone = larp_tracy::zone!("relay: card copies fetched in flight");
         use std::sync::Arc;
         type Piece = (Arc<crate::shadow::Shadow>, usize, usize, usize, u64);
         let mut pieces: Vec<Piece> = Vec::new();
+        let mut prefix=0usize;
         {
             let work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
             let Some(work) = work.as_ref() else {
-                return false;
+                return 0;
             };
             let Some(inflight) = &work.inflight else {
-                return false;
+                return 0;
             };
             let dwords = (work.differs.2 / 4) as usize;
             // SAFETY: the mappings of the results and the tickets. The
@@ -9998,8 +10096,10 @@ impl Host {
             };
             let slots = inflight.fetched.2;
             for plan in plans {
+                let checkpoint=pieces.len();
+                let complete=(||->bool {
                 if plan.ranges.is_empty() {
-                    continue;
+                    return true;
                 }
                 if !plan.inflight || plan.ranges.iter().any(|r| !r.compared) {
                     return false;
@@ -10060,8 +10160,17 @@ impl Host {
                         }
                     }
                 }
+                true
+                })();
+                if !complete {
+                    if !overdrive_sync() {return 0}
+                    pieces.truncate(checkpoint);
+                    break;
+                }
+                prefix+=1;
             }
         }
+        let plans=&plans[..prefix];
         // Outside the lock: no slot of these plans is written over before
         // their tickets are landed (`inflight_tickets_landed`, after this).
         let mut title = Vec::new();
@@ -10085,7 +10194,7 @@ impl Host {
         if let Some(last) = plans.iter().map(|p| p.sent_as).max() {
             crate::shadow::relay_fetched(last);
         }
-        true
+        prefix
     }
 
     /// [`late`], on the thread that lands flights: `items` are the first
@@ -11239,11 +11348,25 @@ impl Host {
                 // may write too, and this submission refreshes it. The flights
                 // are settled, and the asking made again: the copy-back wrote
                 // title memory, which other copies of it must see.
-                if behind && stale_under_flights(runs) {
+                if behind && let Some(stale) = stale_under_flights(runs) {
                     let settling = std::time::Instant::now();
-                    self.settle(&mut submitted, WHY_STALE);
+                    if overdrive_sync() {
+                        // The line retains writes of in-hand landings until
+                        // their copyback is complete. Wait for overlap to
+                        // disappear, not for unrelated flights to finish.
+                        relay_wait(WHY_STALE, |line| stale.iter().all(|&(a,b)| !touches(&line.written,a,b)));
+                        crate::watch::ask_once(ranges);
+                        // Changed journals/plans may expose a new dependency.
+                        // Preserve the conservative full settle if still unsure.
+                        if stale_under_flights(runs).is_some() || (recheck_plan() && late_blocked(runs).is_some()) {
+                            self.settle(&mut submitted, WHY_STALE);
+                            crate::watch::ask_once(ranges);
+                        }
+                    } else {
+                        self.settle(&mut submitted, WHY_STALE);
+                        crate::watch::ask_once(ranges);
+                    }
                     settled += settling.elapsed();
-                    crate::watch::ask_once(ranges);
                 }
             });
         }
@@ -11365,7 +11488,13 @@ impl Host {
         let flown = late;
         if flown && self.card_results_low() {
             let settling = std::time::Instant::now();
-            self.settle(&mut submitted, WHY_MOST);
+            if overdrive_sync() {
+                // Read an atomic under the relay line lock, never CARD_WORK:
+                // card_before holds CARD_WORK while it may need the line.
+                relay_wait(WHY_MOST, |_| !results_low());
+            } else {
+                self.settle(&mut submitted, WHY_MOST);
+            }
             settled += settling.elapsed();
         }
         // The pieces' uploads (`crate::pieces`): ahead of everything of
