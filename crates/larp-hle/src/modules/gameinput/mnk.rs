@@ -700,7 +700,7 @@ pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: 
     }
     // Without bindings.ini: the keyboard and mouse of `LARP_CONTROLS` (`mouse`).
     if !enabled() {
-        return super::mouse::handle_window_message(hwnd, message, wparam, lparam).then_some(0);
+        return super::mouse::handle_window_message(hwnd, message, wparam, lparam);
     }
     crate::mouselook::window_message(hwnd, message, lparam);
     // The title's menus and map: the cursor shows and is theirs.

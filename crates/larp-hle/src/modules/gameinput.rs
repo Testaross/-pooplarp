@@ -344,6 +344,7 @@ impl Packets {
         }
         if !HOST_PAD_USED.load(Ordering::Relaxed) && taken_by_pad(before, down) {
             HOST_PAD_USED.store(true, Ordering::Relaxed);
+            mouse::notify_pad_used();
             tracing::debug!(slot, "input: a host pad is in use, the keyboard no longer presses the pads");
         }
     }

@@ -244,7 +244,10 @@ pub(super) const CLASSIC: &[(&str, &[&str])] = &[
     ("flight_gear", &["G"]),
 ];
 
-/// Traditional keyboard mapping preset (`profile = alternative` or `LARP_CONTROLS_PROFILE=alternative`).
+/// Traditional keyboard mapping preset (`profile = alternative` or `LARP_CONTROLS_PROFILE=alternative`),
+/// mapped to the title's actual Xbox pad inputs:
+/// A = jump/climb/handbrake, B = crouch/cancel, X = reload/melee, Y = interact/enter-exit,
+/// L3 = sprint/horn, R3 = look behind, LB = weapon wheel, RB = cover.
 pub(super) const ALTERNATIVE: &[(&str, &[&str])] = &[
     // [general]
     ("menu", &["Esc", "P"]),
@@ -254,29 +257,25 @@ pub(super) const ALTERNATIVE: &[(&str, &[&str])] = &[
     ("partner_menu", &["N"]),
     ("detonate", &["J"]),
     ("radio", &[".", "/"]),
-    ("look_behind", &["C", "Mouse3"]),
-    ("focus", &["CapsLock"]),
+    ("look_behind", &["C"]),
+    ("focus", &["CapsLock", "Mouse3"]),
     // [foot]
     ("move_up", &["W"]),
     ("move_down", &["S"]),
     ("move_left", &["A"]),
     ("move_right", &["D"]),
-    ("sprint", &["Shift"]),
-    ("walk", &["Alt"]),
-    ("jump", &["Space"]),
-    ("crouch", &["Ctrl"]),
-    ("rest", &["Z"]),
-    ("enter_vehicle", &["E"]),
-    ("interact", &["G"]),
-    ("melee", &["F"]),
-    ("reload", &["R"]),
-    ("aim", &["Mouse2"]),
-    ("shoot", &["Mouse1"]),
-    ("cover", &["Q"]),
-    ("pad_x", &["X"]),
-    ("pad_rb", &["Mouse5"]),
+    ("sprint", &["Shift"]),          // L3: Sprint / Run
+    ("walk", &["Alt"]),              // Walk modifier
+    ("jump", &["Space"]),            // A: Jump / Climb / Handbrake
+    ("pad_b", &["Ctrl"]),            // B: Crouch
+    ("pad_x", &["R", "F"]),          // X: Reload (R) / Melee (F)
+    ("enter_vehicle", &["E"]),       // Y: Enter / Exit Vehicle & Interact
+    ("interact", &["G"]),            // D-Pad Right: Secondary Interact
+    ("aim", &["Mouse2"]),            // LT: Aim
+    ("shoot", &["Mouse1"]),          // RT: Shoot
+    ("cover", &["Q"]),               // RB: Take Cover
+    ("pad_rb", &["Mouse5"]),         // RB: Optional side button
     // [vehicle]
-    ("horn", &["H"]),
     ("headlights", &["H"]),
     ("vehicle_horn", &["G"]),
     ("radio_wheel", &["Q"]),
@@ -294,10 +293,10 @@ pub(super) const ALTERNATIVE: &[(&str, &[&str])] = &[
     // [menu]
     ("confirm", &["Enter"]),
     ("cancel", &["Backspace"]),
-    ("dpad_up", &["Up", "WheelUp"]),
-    ("dpad_down", &["Down", "WheelDown"]),
-    ("dpad_left", &["Left"]),
-    ("dpad_right", &["Right"]),
+    ("dpad_up", &["Up"]),
+    ("dpad_down", &["Down"]),
+    ("dpad_left", &["Left", "WheelUp"]),
+    ("dpad_right", &["Right", "WheelDown"]),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -355,6 +354,8 @@ pub(super) struct Binds {
     pub(super) walk_scale: f32,
     /// `profile = classic`.
     pub(super) classic: bool,
+    /// Human-readable active profile name (`owner`, `classic`, or `alternative`).
+    pub(super) profile_name: &'static str,
     /// A `flight_*` key is bound: only then does the pilot's seat fly by them.
     pub(super) flight: bool,
 }
@@ -529,6 +530,11 @@ impl Binds {
     pub(super) fn from_ini(custom: &HashMap<String, String>) -> Binds {
         let (profile, env_forced) = active_profile(custom);
         let classic = profile == Profile::Classic;
+        let profile_name = match profile {
+            Profile::Owner => "owner",
+            Profile::Classic => "classic",
+            Profile::Alternative => "alternative",
+        };
         let mut list = Vec::new();
         // Keys the file binds, which leave the defaults they had: a key bound to an action of
         // every seat leaves every default; one bound to an in-vehicle or pilot-seat action only
@@ -596,7 +602,7 @@ impl Binds {
             .unwrap_or(DEFAULT_WALK_SCALE)
             .clamp(0.1, 0.95);
         let flight = list.iter().any(|b| matches!(b.out, Out::Flight(_)) && !b.keys.is_empty());
-        Binds { list, long: Duration::from_millis(long), keyboard_driving, walk_scale, classic, flight }
+        Binds { list, long: Duration::from_millis(long), keyboard_driving, walk_scale, classic, profile_name, flight }
     }
 
     /// The keys bound to `out`, in the actions' order.
@@ -1111,15 +1117,23 @@ mod tests {
         for (name, _) in CLASSIC {
             assert!(ACTIONS.iter().any(|a| a.names[0] == *name), "{name}");
         }
-        // Every ALTERNATIVE name is an action's, and X never fires the gun.
+        // Every ALTERNATIVE name is an action's, mapped to the title's real pad buttons, and X never fires.
         let alt = binds("profile = alternative");
         for (name, _) in ALTERNATIVE {
             assert!(ACTIONS.iter().any(|a| a.names[0] == *name), "{name}");
         }
-        assert_eq!(keys(&alt, "reload"), vec![b'R']);
-        assert_eq!(keys(&alt, "enter_vehicle"), vec![b'E']);
-        assert_eq!(keys(&alt, "melee"), vec![b'F']);
+        assert_eq!(alt.profile_name, "alternative");
+        assert_eq!(keys(&alt, "pad_x"), vec![b'R', b'F']);
+        assert_eq!(keys(&alt, "pad_b"), vec![0x11]); // Ctrl -> B (crouch)
+        assert_eq!(keys(&alt, "sprint"), vec![0x10]); // Shift -> L3 (sprint)
+        assert_eq!(keys(&alt, "enter_vehicle"), vec![b'E']); // E -> Y (enter/interact)
+        assert_eq!(keys(&alt, "cover"), vec![b'Q']); // Q -> RB (cover)
         assert_eq!(keys(&alt, "shoot"), vec![0x01]);
+        assert_eq!(poll(&alt, b"R", Seat::None).buttons, X);
+        assert_eq!(poll(&alt, b"F", Seat::None).buttons, X);
+        assert_eq!(poll(&alt, &[0x11], Seat::None).buttons, B);
+        assert_eq!(poll(&alt, &[0x10], Seat::None).buttons, LEFT_STICK);
+        assert_eq!(poll(&alt, b"E", Seat::None).buttons, Y);
         assert_eq!(poll(&alt, b"X", Seat::None).right_trigger, 0.0);
     }
 

@@ -221,7 +221,7 @@ fn load_config() -> &'static Binds {
         FLIGHT_MOUSE.store(flag("flight_mouse"), Ordering::Relaxed);
         let binds = Binds::from_ini(&custom);
         tracing::info!(
-            profile = if binds.classic { "classic" } else { "owner" },
+            profile = binds.profile_name,
             keyboard_driving = binds.keyboard_driving,
             flight_keys = binds.flight,
             walk_scale = binds.walk_scale,
@@ -375,18 +375,53 @@ pub(super) fn release_capture_for_menu(hwnd: *mut c_void) {
     }
 }
 
+/// Most recent title HWND seen by `handle_window_message`, so the gamepad poll
+/// thread can post `WM_SETCURSOR` to hide the cursor immediately on pad input.
+static LAST_HWND: AtomicUsize = AtomicUsize::new(0);
+
+/// Wakes the window's cursor handling immediately when a gamepad takes over so
+/// the cursor hides without waiting for a mouse nudge (ported from LarpCity).
+pub(super) fn notify_pad_used() {
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+    let hwnd = LAST_HWND.load(Ordering::Relaxed);
+    if hwnd != 0 {
+        // SAFETY: asynchronous Win32 post to the game window's own thread.
+        unsafe {
+            wm::PostMessageW(hwnd as *mut c_void, wm::WM_SETCURSOR, hwnd, wm::HTCLIENT as isize);
+        }
+    }
+}
+
+fn should_hide_pad_cursor(message: u32, lparam: isize, foreground: bool, menu_open: bool) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+    message == wm::WM_SETCURSOR && foreground && !menu_open && (lparam as u16) == wm::HTCLIENT as u16
+}
+
 /// A window message (through `mnk::window_message`, only while `bindings.ini`
-/// is off): true when it was taken (the click that captures the cursor).
+/// is off): `Some(res)` when handled (`Some(1)` for `WM_SETCURSOR` cursor hiding,
+/// `Some(0)` for the click that captures the cursor).
 pub(super) fn handle_window_message(
     hwnd: *mut c_void,
     message: u32,
     wparam: usize,
     lparam: isize,
-) -> bool {
+) -> Option<isize> {
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
-    if !mnk_enabled() || hwnd.is_null() {
-        return false;
+    if hwnd.is_null() {
+        return None;
+    }
+    LAST_HWND.store(hwnd as usize, Ordering::Relaxed);
+    let menu_open = super::f10_open();
+    if !mnk_enabled() {
+        // SAFETY: plain foreground query on the window's thread.
+        let foreground = unsafe { wm::GetForegroundWindow() == hwnd };
+        if should_hide_pad_cursor(message, lparam, foreground, menu_open) {
+            // SAFETY: plain Win32 call on the window's thread.
+            unsafe { wm::SetCursor(std::ptr::null_mut()) };
+            return Some(1);
+        }
+        return None;
     }
     register_raw_mouse(hwnd);
     // A key or a mouse button hands control back to the keyboard and mouse (a pad takes it again
@@ -399,13 +434,21 @@ pub(super) fn handle_window_message(
         tracing::debug!("input: the keyboard and mouse are in use again");
     }
     let pad_used = super::HOST_PAD_USED.load(Ordering::Relaxed);
-    // With a pad in the user's hands the mouse presses nothing: the cursor is theirs again.
+    // With a pad in the user's hands the mouse presses nothing: release capture and hide cursor over client area.
     if pad_used && CAPTURED.load(Ordering::Relaxed) {
         set_capture(hwnd, false);
     }
+    if pad_used {
+        // SAFETY: plain foreground query on the window's thread.
+        let foreground = unsafe { wm::GetForegroundWindow() == hwnd };
+        if should_hide_pad_cursor(message, lparam, foreground, menu_open) {
+            // SAFETY: plain Win32 call on the window's thread.
+            unsafe { wm::SetCursor(std::ptr::null_mut()) };
+            return Some(1);
+        }
+    }
     // F10 let the capture go: once its menu has been open and is shut again, the first mouse
     // move takes it back (larpcity 2cf1ff7).
-    let menu_open = super::f10_open();
     match MENU_CAPTURE.load(Ordering::Relaxed) {
         MENU_CAP_F10_PENDING if menu_open => MENU_CAPTURE.store(MENU_CAP_OPEN, Ordering::Relaxed),
         MENU_CAP_OPEN if !menu_open && !pad_used && matches!(message, wm::WM_MOUSEMOVE | wm::WM_INPUT) => {
@@ -435,7 +478,7 @@ pub(super) fn handle_window_message(
             if !CAPTURED.load(Ordering::Relaxed) && !pad_used && !menu_open {
                 MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
                 set_capture(hwnd, true);
-                return true;
+                return Some(0);
             }
             MOUSE_BUTTONS.fetch_or(MB_LEFT, Ordering::Relaxed);
         }
@@ -467,7 +510,7 @@ pub(super) fn handle_window_message(
         wm::WM_INPUT if (!mouse_thread() || THREAD_FAILED.load(Ordering::Relaxed)) && CAPTURED.load(Ordering::Relaxed) => raw_mouse_message(lparam),
         _ => {}
     }
-    false
+    None
 }
 
 /// `LARP_MOUSE_THREAD=1` (off by default): the mouse's raw input goes to a window of a thread of
@@ -723,5 +766,16 @@ mod tests {
         assert_eq!(stronger(1.0, 0.5), 1.0);
         assert_eq!(stronger(0.0, -0.5), -0.5);
         assert_eq!(stronger(-1.0, 0.9), -1.0);
+    }
+
+    #[test]
+    fn pad_cursor_hides_only_over_focused_client_area() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+        assert!(should_hide_pad_cursor(wm::WM_SETCURSOR, wm::HTCLIENT as isize, true, false));
+        assert!(!should_hide_pad_cursor(wm::WM_SETCURSOR, wm::HTCLIENT as isize, true, true));
+        assert!(!should_hide_pad_cursor(wm::WM_SETCURSOR, wm::HTCAPTION as isize, true, false));
+        assert!(!should_hide_pad_cursor(wm::WM_SETCURSOR, wm::HTLEFT as isize, true, false));
+        assert!(!should_hide_pad_cursor(wm::WM_SETCURSOR, wm::HTCLIENT as isize, false, false));
+        assert!(!should_hide_pad_cursor(wm::WM_MOUSEMOVE, wm::HTCLIENT as isize, true, false));
     }
 }
