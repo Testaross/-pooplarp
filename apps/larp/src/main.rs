@@ -11,6 +11,8 @@ mod hooks;
 mod inspect;
 mod mfg;
 mod mips;
+#[cfg(windows)]
+mod nvprofile;
 mod pieces;
 mod run;
 mod shader;
@@ -145,6 +147,20 @@ enum Command {
     /// Show the paths the environment gives (`LARP_GAME_DIR`,
     /// `LARP_CACHE_DIR`, `LARP_DATA_DIR`) and check them.
     Config,
+    /// Inspect or set NVIDIA's shader heap (driver setting `0x001ABC0F`) to
+    /// 1024 or 2048 MiB to prevent `0x887A0005` Device Lost crashes.
+    #[cfg(windows)]
+    NvProfile {
+        /// Set the shader heap to 1024 or 2048 MiB (requires Administrator on some drivers).
+        #[arg(long, value_name = "MB")]
+        mb: Option<u32>,
+        /// Remove the "Larp (shader heap)" profile.
+        #[arg(long, conflicts_with_all = ["mb", "exes"])]
+        remove: bool,
+        /// Extra executable names to include alongside `larp.exe` and `bandaid.exe`.
+        #[arg(long = "exe", value_name = "EXE")]
+        exes: Vec<String>,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -331,6 +347,8 @@ fn main() -> Result<()> {
             if execute {
                 // Before the D3D12 device, NGX and Streamline are made in `run`.
                 mfg::load();
+                #[cfg(windows)]
+                nvprofile::check_on_run();
             }
             run::run(&exe, unimplemented, strict, execute, console, stream_budget, card_budget, &title_args)
         }
@@ -342,6 +360,17 @@ fn main() -> Result<()> {
             progress,
         } => translate::precompile(paths, used_only, if_needed, jobs, progress),
         Command::Config => show_config(),
+        #[cfg(windows)]
+        Command::NvProfile { mb, remove, exes } => {
+            let names = nvprofile::exe_names(Some(&nvprofile::own_name()), &exes);
+            if remove {
+                nvprofile::remove()
+            } else if let Some(mb) = mb {
+                nvprofile::install(mb, &names)
+            } else {
+                nvprofile::status(&names)
+            }
+        }
     }
 }
 

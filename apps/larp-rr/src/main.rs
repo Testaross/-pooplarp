@@ -46,6 +46,7 @@ const WM_GAME_ENDED: u32 = WM_APP + 1;
 const WM_PRECOMPILE_ENDED: u32 = WM_APP + 2;
 const WM_SCRIPT_ENDED: u32 = WM_APP + 3;
 const WM_PRECOMPILE_PROGRESS: u32 = WM_APP + 4;
+const WM_NVPROFILE_ENDED: u32 = WM_APP + 5;
 
 const BASE_W: f32 = 1260.0;
 const BASE_H: f32 = 780.0;
@@ -65,6 +66,7 @@ const FOLDER_ABOUT: [&str; 4] = [
 enum Item {
     GameExe,
     Runtime,
+    NvProfile,
     PrecompileRow,
     ClearShaderCache,
     SkipIntro,
@@ -89,6 +91,7 @@ const PAGES: &[&[Item]] = &[
     &[
         Item::GameExe,
         Item::Runtime,
+        Item::NvProfile,
         Item::PrecompileRow,
         Item::ClearShaderCache,
         Item::SkipIntro,
@@ -297,6 +300,8 @@ struct App {
     precompile_modal_open: bool,
     confirm_clear_cache: bool,
     script_running: bool,
+    nvprofile_running: bool,
+    nv_heap: sys::NvHeapStatus,
     minimise: bool,
     quit: bool,
     toast: Option<(String, BadgeTone)>,
@@ -307,6 +312,7 @@ impl App {
     fn new() -> Self {
         let paths = Paths::find();
         let ini = ini::Ini::load(&paths.ini);
+        let nv_heap = sys::query_nv_shader_heap(&paths.exe);
         Self {
             paths,
             ini,
@@ -321,6 +327,8 @@ impl App {
             precompile_modal_open: false,
             confirm_clear_cache: false,
             script_running: false,
+            nvprofile_running: false,
+            nv_heap,
             minimise: false,
             quit: false,
             toast: None,
@@ -445,6 +453,7 @@ impl App {
         match item {
             Item::GameExe => self.browse_game(owner),
             Item::Runtime => self.fetch_runtime(owner),
+            Item::NvProfile => self.apply_nv_profile(owner),
             Item::PrecompileRow => self.start_precompile(owner),
             Item::ClearShaderCache => self.clear_shader_cache(),
             Item::SkipIntro => self.skip_intro = !self.skip_intro,
@@ -528,6 +537,27 @@ impl App {
             self.set_toast("D3D12 Agility SDK is already installed in bin\\D3D12.", BadgeTone::Good);
         } else {
             self.set_toast("Place D3D12Core.dll and d3d12SDKLayers.dll in bin\\D3D12\\.", BadgeTone::Warn);
+        }
+    }
+
+    fn apply_nv_profile(&mut self, owner: HWND) {
+        if self.nvprofile_running {
+            return;
+        }
+        if self.nv_heap == sys::NvHeapStatus::NotNvidia {
+            self.set_toast("NVIDIA driver not detected — shader heap fix is only for NVIDIA GPUs.", BadgeTone::Neutral);
+            return;
+        }
+        if !self.paths.exe.is_file() {
+            self.set_toast("bin\\larp.exe not found.", BadgeTone::Warn);
+            return;
+        }
+        match sys::install_nv_shader_heap(&self.paths.exe, &self.paths.root, owner, WM_NVPROFILE_ENDED) {
+            Ok(()) => {
+                self.nvprofile_running = true;
+                self.set_toast("Applying 2048 MB NVIDIA shader heap profile (accept UAC if prompted)...", BadgeTone::Accent);
+            }
+            Err(e) => self.set_toast(format!("Failed to apply NVIDIA shader heap profile: {e}"), BadgeTone::Warn),
         }
     }
 
@@ -745,6 +775,47 @@ impl App {
                     },
                 }
             }
+            Item::NvProfile => {
+                let (value, tone, status) = if self.nvprofile_running {
+                    ("APPLYING...".into(), BadgeTone::Accent, "Writing NVIDIA driver profile (0x001ABC0F = 2048 MB)...".into())
+                } else {
+                    match self.nv_heap {
+                        sys::NvHeapStatus::Active(mb) => (
+                            format!("{mb} MB ACTIVE"),
+                            BadgeTone::Good,
+                            format!("NVIDIA shader heap profile active at {mb} MiB (prevents 0x887A0005 crashes)."),
+                        ),
+                        sys::NvHeapStatus::Default512 => (
+                            "FIX (2048 MB)".into(),
+                            BadgeTone::Warn,
+                            "Driver is at default 512 MiB — click to set 2048 MiB and prevent 0x887A0005 Device Lost crashes.".into(),
+                        ),
+                        sys::NvHeapStatus::NotNvidia => (
+                            "NOT NEEDED".into(),
+                            BadgeTone::Neutral,
+                            "No NVIDIA driver detected — this fix applies to NVIDIA GPUs only.".into(),
+                        ),
+                        sys::NvHeapStatus::Unknown => (
+                            "APPLY FIX".into(),
+                            BadgeTone::Accent,
+                            "Click to apply NVIDIA 2048 MiB shader heap profile (may prompt for Administrator).".into(),
+                        ),
+                    }
+                };
+                RowModel {
+                    label: "NVIDIA Shader Heap Fix".into(),
+                    value,
+                    is_switch: false,
+                    switch_on: false,
+                    is_action: true,
+                    is_default: false,
+                    badge_tone: tone,
+                    index: 0,
+                    count: 0,
+                    about: "Sets NVIDIA driver setting 0x001ABC0F to 2048 MiB for larp.exe and bandaid.exe to prevent 0x887A0005 Device Lost crashes on NVIDIA GPUs (no NVIDIA Profile Inspector needed).".into(),
+                    status,
+                }
+            }
             Item::PrecompileRow => RowModel {
                 label: "Pre-compile Game Shaders".into(),
                 value: if self.precompiling { "RUNNING...".into() } else { "RUN NOW".into() },
@@ -916,6 +987,7 @@ enum Ev {
     PrecompileProgress,
     PrecompileEnded(u32),
     ScriptEnded,
+    NvProfileEnded(u32),
 }
 
 thread_local! {
@@ -998,6 +1070,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
             WM_SCRIPT_ENDED => {
                 push(Ev::ScriptEnded);
+                LRESULT(0)
+            }
+            WM_NVPROFILE_ENDED => {
+                push(Ev::NvProfileEnded(wp.0 as u32));
                 LRESULT(0)
             }
             WM_DESTROY => {
@@ -1356,6 +1432,25 @@ fn run() -> windows::core::Result<()> {
                             },
                             if app.runtime_ready() { BadgeTone::Good } else { BadgeTone::Warn },
                         );
+                        dirty = true;
+                    }
+                    Ev::NvProfileEnded(code) => {
+                        app.nvprofile_running = false;
+                        app.nv_heap = sys::query_nv_shader_heap(&app.paths.exe);
+                        match app.nv_heap {
+                            sys::NvHeapStatus::Active(mb) => app.set_toast(
+                                format!("NVIDIA shader heap set to {mb} MiB (0x887A0005 fix active)."),
+                                BadgeTone::Good,
+                            ),
+                            _ if code == 0 => app.set_toast(
+                                "NVIDIA shader heap profile updated.",
+                                BadgeTone::Good,
+                            ),
+                            _ => app.set_toast(
+                                "Could not update NVIDIA profile — accept the Administrator prompt or run `bin\\larp.exe nv-profile --mb 2048` as Admin.",
+                                BadgeTone::Warn,
+                            ),
+                        }
                         dirty = true;
                     }
                 }

@@ -286,3 +286,93 @@ pub fn run_powershell(script: &Path, cwd: &Path, window: HWND, done_msg: u32) ->
     });
     Ok(())
 }
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NvHeapStatus {
+    Unknown,
+    NotNvidia,
+    Default512,
+    Active(u32),
+}
+
+/// Queries `bin\larp.exe nv-profile` silently to inspect the NVIDIA shader heap profile.
+pub fn query_nv_shader_heap(exe: &Path) -> NvHeapStatus {
+    if !exe.is_file() {
+        return NvHeapStatus::Unknown;
+    }
+    let Ok(out) = Command::new(exe)
+        .arg("nv-profile")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    else {
+        return NvHeapStatus::Unknown;
+    };
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    if !out.status.success() {
+        let lower = combined.to_ascii_lowercase();
+        if lower.contains("no nvidia") || lower.contains("nvapi64.dll") {
+            return NvHeapStatus::NotNvidia;
+        }
+        return NvHeapStatus::Unknown;
+    }
+    let mut active_mb: Option<u32> = None;
+    for line in combined.lines() {
+        if let Some((_, rest)) = line.split_once("shader heap ") {
+            if let Some(num) = rest.split_whitespace().next().and_then(|s| s.parse::<u32>().ok()) {
+                active_mb = Some(active_mb.map_or(num, |prev| prev.min(num)));
+            } else if rest.contains("not set") {
+                return NvHeapStatus::Default512;
+            }
+        }
+    }
+    match active_mb {
+        Some(mb) => NvHeapStatus::Active(mb),
+        None => NvHeapStatus::Default512,
+    }
+}
+
+/// Applies the 2048 MiB NVIDIA shader heap profile (`nv-profile --mb 2048`).
+/// Tries silently first; if the driver requires Administrator privileges, elevates via UAC.
+pub fn install_nv_shader_heap(exe: &Path, cwd: &Path, window: HWND, done_msg: u32) -> std::io::Result<()> {
+    let exe = exe.to_path_buf();
+    let cwd = cwd.to_path_buf();
+    let hwnd = window.0 as isize;
+    std::thread::spawn(move || {
+        let direct = Command::new(&exe)
+            .args(["nv-profile", "--mb", "2048"])
+            .current_dir(&cwd)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .is_ok_and(|s| s.success());
+        let code = if direct {
+            0u32
+        } else {
+            let escaped = exe.display().to_string().replace('\'', "''");
+            let ps = format!(
+                "$p = Start-Process -FilePath '{escaped}' -ArgumentList 'nv-profile','--mb','2048' -Verb RunAs -WindowStyle Hidden -PassThru -Wait; exit $p.ExitCode"
+            );
+            Command::new("powershell")
+                .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps])
+                .current_dir(&cwd)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .status()
+                .ok()
+                .and_then(|s| s.code())
+                .map_or(1u32, |c| c as u32)
+        };
+        unsafe {
+            let _ = PostMessageW(Some(HWND(hwnd as *mut _)), done_msg, WPARAM(code as usize), LPARAM(0));
+        }
+    });
+    Ok(())
+}
