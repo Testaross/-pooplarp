@@ -1776,6 +1776,7 @@ mod direct_tests {
                 stage,
                 hash: stage.to_owned(),
                 container: Vec::new(),
+                cull: false,
                 translated: translated(host),
                 quad: OnceLock::new(),
                 lists: translated(lists),
