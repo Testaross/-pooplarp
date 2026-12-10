@@ -51,7 +51,8 @@ jobs:
           # Only the seven tests proven to require unavailable SM 6.6 hardware
           # are excluded here. They remain enabled in normal local cargo test.
           Write-Host "::warning::Seven SM 6.6 device tests deferred to a compatible GPU; all other failures block the release build."
-          $testArgs = @('--locked', '--workspace', '--')
+          # Write-watch tests share process-wide guards. Avoid contention between test cases.
+          $testArgs = @('--locked', '--workspace', '--', '--test-threads=1')
           $hardwareTests = @(
             'emit::buffer_tests::gpu::d16_data_of_integer_views_picked_from_the_heap_keeps_its_bits',
             'emit::buffer_tests::gpu::normalized_buffer_formats_load_correctly_rounded_quotients',
