@@ -524,8 +524,16 @@ fn start_mouse_thread() {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
         let made = std::thread::Builder::new().name("larp-mouse".into()).spawn(|| {
+            use windows_sys::Win32::System::Threading::{
+                GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+            };
             use windows_sys::Win32::UI::Input::{RAWINPUTDEVICE, RIDEV_INPUTSINK, RegisterRawInputDevices};
             use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+            // SAFETY: raises only our dedicated raw-input drain thread so 1000-8000 Hz mouse packets
+            // are drained immediately without queueing behind game or shader-compile threads.
+            unsafe {
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+            }
             unsafe extern "system" fn proc(hwnd: windows_sys::Win32::Foundation::HWND, message: u32, wparam: usize, lparam: isize) -> isize {
                 if message == wm::WM_INPUT && CAPTURED.load(Ordering::Relaxed) {
                     raw_mouse_message(lparam);
@@ -624,13 +632,15 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let mut buttons = pressed.buttons;
     let (mut left_x, mut left_y) = (pressed.left[0], pressed.left[1]);
 
+    // Refresh the cached menu/pause + radial-wheel hint once per 8 ms poll so the high-rate
+    // `larp-mouse` raw-input thread never walks HUD memory per packet.
+    let wheel_open = crate::mouselook::refresh_hud_cache();
     // Weapon-aware extras (off unless asked; larpcity ab2b8f9): the weapon is read only for them,
     // on foot.
     let melee_on = LMB_MELEE.load(Ordering::Relaxed);
     let ads = ads_multiplier();
     let mut aiming = false;
     if (melee_on || ads != 1.0) && seat == binds::Seat::None {
-        let wheel_open = crate::mouselook::radial_wheel_active();
         let unarmed = crate::vehicle::is_unarmed();
         buttons |= lmb_melee(melee_on, true, wheel_open, mb, unarmed);
         aiming = !wheel_open && unarmed == Some(false) && pressed.left_trigger > 0.5;

@@ -158,6 +158,7 @@ const PAGES: &[&[Item]] = &[
     &[
         Item::Opt("controls_profile"),
         Item::Opt("mouse_look"),
+        Item::Opt("mouse_smooth"),
         Item::Opt("mouse_sensitivity"),
         Item::Opt("mouse_invert"),
         Item::Opt("vehicle_camera"),

@@ -57,7 +57,170 @@ const HUD_SHOP_MENU: u32 = 0x4ce0_2008;
 pub const DEFAULT_SENS: f32 = 0.0015;
 /// Counts older than this when the look runs again are dropped: the
 /// cameras did not run (a map, a cut-scene), and the camera must not jump.
-const STALE_US: u64 = 100_000;
+/// 350 ms (LarpCeption) so brief streaming hitches do not discard mouse motion.
+const STALE_US: u64 = 350_000;
+/// Fallback wall-clock window for two-camera blend sharing when `ENGINE_TIME_MS` is 0;
+/// primary sharing keys on identical `ENGINE_TIME_MS` within `BLEND_MAX_US`.
+const BLEND_US: u64 = 2_500;
+const BLEND_MAX_US: u64 = 45_000;
+/// Smooth hold duration (150 ms) for the "looked lately" fields (`+0x8c/+0x90/+0x94`)
+/// so camera follow/auto-align springs do not snap `1.0 -> 0.0 -> 1.0` during slow pans.
+const LOOK_HOLD_US: u64 = 150_000;
+/// Maximum age of the cached HUD/radial-wheel hint before falling back to a live check.
+const HUD_HINT_MAX_AGE_US: u64 = 50_000;
+
+/// Adaptive anti-judder mode (`LARP_MOUSE_SMOOTH=auto|off|0|<0.35..1.0>`):
+/// exact-conservation residual carry (`sum(emitted) == sum(raw)`) that removes
+/// integer-count and frame-interval judder during smooth pans while emitting
+/// 100% immediately on direction reversals and fast flicks.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SmoothMode {
+    Off,
+    Auto,
+    Fixed(f32),
+}
+
+impl SmoothMode {
+    fn parse(value: Option<&str>) -> Self {
+        match value.map(|v| v.trim().to_ascii_lowercase()) {
+            None => Self::Auto,
+            Some(v) if v.is_empty() || v == "auto" || v == "on" || v == "1" => Self::Auto,
+            Some(v) if matches!(v.as_str(), "0" | "off" | "false" | "no" | "raw") => Self::Off,
+            Some(v) => v
+                .parse::<f32>()
+                .ok()
+                .filter(|a| a.is_finite() && (0.35..=1.0).contains(a))
+                .map(|a| if a >= 0.999 { Self::Off } else { Self::Fixed(a) })
+                .unwrap_or(Self::Auto),
+        }
+    }
+}
+
+fn smooth_mode() -> SmoothMode {
+    static MODE: std::sync::OnceLock<SmoothMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| SmoothMode::parse(std::env::var("LARP_MOUSE_SMOOTH").ok().as_deref()))
+}
+
+/// Lossless residual anti-judder filter (ported from LarpCeption `mousehook.rs`):
+/// `sum(emitted) == sum(raw)` to floating-point precision.
+#[derive(Default)]
+struct MotionSmoother {
+    rem_x: f32,
+    rem_y: f32,
+    prev_emit_x: f32,
+    prev_emit_y: f32,
+    last_motion_us: u64,
+    hold_mag: f32,
+}
+
+impl MotionSmoother {
+    fn clear(&mut self) {
+        self.rem_x = 0.0;
+        self.rem_y = 0.0;
+        self.prev_emit_x = 0.0;
+        self.prev_emit_y = 0.0;
+        self.last_motion_us = 0;
+        self.hold_mag = 0.0;
+    }
+
+    fn step_axis(mode: SmoothMode, raw: f32, rem: &mut f32, prev_emit: &mut f32, speed_cps: f32) -> f32 {
+        let total = *rem + raw;
+        if total == 0.0 {
+            *rem = 0.0;
+            *prev_emit = 0.0;
+            return 0.0;
+        }
+        let alpha = match mode {
+            SmoothMode::Off => 1.0,
+            SmoothMode::Auto | SmoothMode::Fixed(_) => {
+                // Instant zero-lag snap on direction reversal or sign flip.
+                if (raw != 0.0 && *prev_emit != 0.0 && raw * *prev_emit < 0.0)
+                    || (total * *prev_emit < 0.0)
+                {
+                    1.0
+                } else if raw == 0.0 {
+                    // Flush sub-count tail cleanly on stop so the camera stops dead-still.
+                    if total.abs() < 0.35 { 1.0 } else { 0.85 }
+                } else {
+                    match mode {
+                        SmoothMode::Fixed(a) => a,
+                        SmoothMode::Auto => {
+                            // Light 0.78 steady-pan anti-judder below 350 counts/s, ramping
+                            // smoothly to 1.0 (0 ms lag) at >= 900 counts/s for instant flicks.
+                            const LOW_CPS: f32 = 350.0;
+                            const HIGH_CPS: f32 = 900.0;
+                            const BASE_ALPHA: f32 = 0.78;
+                            if speed_cps <= LOW_CPS {
+                                BASE_ALPHA
+                            } else if speed_cps >= HIGH_CPS {
+                                1.0
+                            } else {
+                                let t = (speed_cps - LOW_CPS) / (HIGH_CPS - LOW_CPS);
+                                BASE_ALPHA + t * (1.0 - BASE_ALPHA)
+                            }
+                        }
+                        SmoothMode::Off => 1.0,
+                    }
+                }
+            }
+        };
+        let emit = total * alpha;
+        *rem = total - emit;
+        if rem.abs() < 1e-4 {
+            *rem = 0.0;
+        }
+        *prev_emit = emit;
+        emit
+    }
+
+    fn filter(&mut self, mode: SmoothMode, raw_dx: i32, raw_dy: i32, dt_us: u64, now: u64) -> (f32, f32, f32) {
+        let dt_s = (dt_us.clamp(1_000, 100_000) as f32) * 1e-6;
+        let rx = raw_dx as f32;
+        let ry = raw_dy as f32;
+        let speed_cps = rx.hypot(ry) / dt_s;
+        let ex = Self::step_axis(mode, rx, &mut self.rem_x, &mut self.prev_emit_x, speed_cps);
+        let ey = Self::step_axis(mode, ry, &mut self.rem_y, &mut self.prev_emit_y, speed_cps);
+
+        let mag = ex.hypot(ey);
+        let hold = if mag > 0.01 {
+            self.last_motion_us = now;
+            let target = (mag / 6.0).clamp(0.12, 1.0);
+            self.hold_mag = self.hold_mag.max(target);
+            self.hold_mag
+        } else if self.last_motion_us != 0 {
+            let age = now.saturating_sub(self.last_motion_us);
+            if age < LOOK_HOLD_US {
+                let frac = 1.0 - (age as f32 / LOOK_HOLD_US as f32);
+                self.hold_mag * frac
+            } else {
+                self.hold_mag = 0.0;
+                0.0
+            }
+        } else {
+            0.0
+        };
+        (ex, ey, hold)
+    }
+}
+
+/// Engine-tick-locked multi-camera blend latch + lossless anti-judder smoother.
+#[derive(Default)]
+struct CameraLatch {
+    last_block: usize,
+    last_us: u64,
+    last_engine_ms: u32,
+    last_ex: f32,
+    last_ey: f32,
+    last_hold: f32,
+    smoother: MotionSmoother,
+}
+
+fn same_tick_blend(block: usize, last_block: usize, engine_ms: u32, last_engine_ms: u32, elapsed_us: u64) -> bool {
+    if block == last_block || last_block == 0 || elapsed_us >= BLEND_MAX_US {
+        return false;
+    }
+    (engine_ms != 0 && engine_ms == last_engine_ms) || elapsed_us < BLEND_US
+}
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static AFTER: AtomicUsize = AtomicUsize::new(0);
@@ -69,10 +232,29 @@ static INVERT_Y: AtomicBool = AtomicBool::new(false);
 static CAPTURED: AtomicBool = AtomicBool::new(false);
 static RAW_DX: AtomicI32 = AtomicI32::new(0);
 static RAW_DY: AtomicI32 = AtomicI32::new(0);
-/// When the look last ran (µs since start), and the block and counts it
-/// took: a second camera blending in within 1.5 ms gets the same counts.
+/// Cached menu/pause and radial-wheel flags refreshed on the 8 ms input poll so
+/// 1000–8000 Hz `WM_INPUT` packets never walk HUD/pause pointers per packet.
+static HUD_MENU_CACHED: AtomicBool = AtomicBool::new(false);
+static HUD_WHEEL_CACHED: AtomicBool = AtomicBool::new(false);
+static HUD_CACHED_US: AtomicU64 = AtomicU64::new(0);
+/// When the look last ran (µs since start).
 static LAST_LOOK_US: AtomicU64 = AtomicU64::new(0);
-static LATCH: std::sync::Mutex<(usize, u64, i32, i32)> = std::sync::Mutex::new((0, 0, 0, 0));
+static LATCH: std::sync::Mutex<CameraLatch> = std::sync::Mutex::new(CameraLatch {
+    last_block: 0,
+    last_us: 0,
+    last_engine_ms: 0,
+    last_ex: 0.0,
+    last_ey: 0.0,
+    last_hold: 0.0,
+    smoother: MotionSmoother {
+        rem_x: 0.0,
+        rem_y: 0.0,
+        prev_emit_x: 0.0,
+        prev_emit_y: 0.0,
+        last_motion_us: 0,
+        hold_mag: 0.0,
+    },
+});
 /// The window raw input was registered for.
 static RAW_WINDOW: AtomicUsize = AtomicUsize::new(0);
 
@@ -178,29 +360,39 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     };
     // SAFETY: the stub's return-address slot.
     unsafe { *slot = ret };
-    let (dx, dy) = take_delta(block as usize);
-    if dx == 0 && dy == 0 {
+    let base = BASE.load(Ordering::Relaxed);
+    let now_ms = if base != 0 {
+        // SAFETY: the engine clock lies in the mapped image's data.
+        unsafe { ((base + ENGINE_TIME_MS) as *const u32).read_unaligned() }
+    } else {
+        0
+    };
+    let (ex, ey, hold) = take_motion(block as usize, now_ms);
+    if ex == 0.0 && ey == 0.0 && hold == 0.0 {
         return;
     }
-    crate::vehicle::note_mouse_motion();
+    if ex != 0.0 || ey != 0.0 {
+        crate::vehicle::note_mouse_motion();
+    }
     let _ = std::panic::catch_unwind(|| {
-        let base = BASE.load(Ordering::Relaxed);
         let sens = f32::from_bits(SENS_BITS.load(Ordering::Relaxed)) * aim_scale();
-        // SAFETY: `block` is the live `LookInputBlock` the look just filled;
-        // the engine clock lies in the image's data.
+        // SAFETY: `block` is the live `LookInputBlock` the look just filled.
         unsafe {
-            let zoom = |at: usize| (block as *const u8).add(at).cast::<f32>().read_unaligned();
-            let (dh, dp) = look_delta(dx, dy, sens, (zoom(0x30), zoom(0x34)), INVERT_Y.load(Ordering::Relaxed));
-            let heading = (block as *mut u8).cast::<f32>();
-            let pitch = (block as *mut u8).add(0x04).cast::<f32>();
-            let (h, p) = (heading.read_unaligned(), pitch.read_unaligned());
-            heading.write_unaligned(if h.is_finite() { h + dh } else { dh });
-            pitch.write_unaligned(if p.is_finite() { p + dp } else { dp });
-            // As a pad's look would leave it: the input fresh, now.
-            let now_ms = ((base + ENGINE_TIME_MS) as *const u32).read_unaligned();
-            (block as *mut u8).add(0x8c).cast::<f32>().write_unaligned(1.0);
-            (block as *mut u8).add(0x90).cast::<u32>().write_unaligned(now_ms);
-            (block as *mut u8).add(0x94).write(1);
+            if ex != 0.0 || ey != 0.0 {
+                let zoom = |at: usize| (block as *const u8).add(at).cast::<f32>().read_unaligned();
+                let (dh, dp) = look_delta_f32(ex, ey, sens, (zoom(0x30), zoom(0x34)), INVERT_Y.load(Ordering::Relaxed));
+                let heading = (block as *mut u8).cast::<f32>();
+                let pitch = (block as *mut u8).add(0x04).cast::<f32>();
+                let (h, p) = (heading.read_unaligned(), pitch.read_unaligned());
+                heading.write_unaligned(if h.is_finite() { h + dh } else { dh });
+                pitch.write_unaligned(if p.is_finite() { p + dp } else { dp });
+            }
+            if hold > 0.0 {
+                // Smooth hold on the "looked lately" fields so camera springs do not snap on slow pans.
+                (block as *mut u8).add(0x8c).cast::<f32>().write_unaligned(hold);
+                (block as *mut u8).add(0x90).cast::<u32>().write_unaligned(now_ms);
+                (block as *mut u8).add(0x94).write(1);
+            }
         }
     });
 }
@@ -223,11 +415,56 @@ fn aim_scale() -> f32 {
 /// times the camera's own zoom scale (aiming and scopes slow it; out of range: 1). No dead zone,
 /// no curve. RAGE axes: mouse right turns clockwise (heading down), mouse up (dy < 0) raises the
 /// pitch, unless `invert_y`.
-fn look_delta(dx: i32, dy: i32, sens: f32, zoom: (f32, f32), invert_y: bool) -> (f32, f32) {
+fn look_delta_f32(dx: f32, dy: f32, sens: f32, zoom: (f32, f32), invert_y: bool) -> (f32, f32) {
     let scale = |z: f32| if z.is_finite() && (0.02..=2.0).contains(&z) { z } else { 1.0 };
-    let dh = -(dx as f32) * sens * scale(zoom.0);
-    let dp = if invert_y { dy as f32 } else { -(dy as f32) } * sens * scale(zoom.1);
+    let dh = -dx * sens * scale(zoom.0);
+    let dp = if invert_y { dy } else { -dy } * sens * scale(zoom.1);
     (dh, dp)
+}
+
+#[cfg(test)]
+fn look_delta(dx: i32, dy: i32, sens: f32, zoom: (f32, f32), invert_y: bool) -> (f32, f32) {
+    look_delta_f32(dx as f32, dy as f32, sens, zoom, invert_y)
+}
+
+/// Refreshes the cached menu/pause and radial-wheel flags from the 8 ms input poll so high-rate
+/// `WM_INPUT` packets never walk HUD memory per packet. Returns whether the radial wheel is open.
+pub fn refresh_hud_cache() -> bool {
+    let paused = menu_or_paused().is_some();
+    let wheel = radial_wheel_active();
+    HUD_MENU_CACHED.store(paused, Ordering::Relaxed);
+    HUD_WHEEL_CACHED.store(wheel, Ordering::Relaxed);
+    HUD_CACHED_US.store(now_us(), Ordering::Release);
+    wheel
+}
+
+fn cached_hud_blocks_look(now: u64) -> bool {
+    let last = HUD_CACHED_US.load(Ordering::Acquire);
+    if last != 0 && now.saturating_sub(last) <= HUD_HINT_MAX_AGE_US {
+        HUD_MENU_CACHED.load(Ordering::Relaxed) || HUD_WHEEL_CACHED.load(Ordering::Relaxed)
+    } else {
+        menu_or_paused().is_some() || radial_wheel_active()
+    }
+}
+
+fn cached_radial_wheel(now: u64) -> bool {
+    let last = HUD_CACHED_US.load(Ordering::Acquire);
+    if last != 0 && now.saturating_sub(last) <= HUD_HINT_MAX_AGE_US {
+        HUD_WHEEL_CACHED.load(Ordering::Relaxed)
+    } else {
+        radial_wheel_active()
+    }
+}
+
+fn clear_smoother() {
+    RAW_DX.store(0, Ordering::Relaxed);
+    RAW_DY.store(0, Ordering::Relaxed);
+    if let Ok(mut latch) = LATCH.lock() {
+        latch.smoother.clear();
+        latch.last_ex = 0.0;
+        latch.last_ey = 0.0;
+        latch.last_hold = 0.0;
+    }
 }
 
 /// The title ran the look `last` (µs; 0 never) recently enough at `now` for counts to go to it.
@@ -237,13 +474,13 @@ fn look_live(last: u64, now: u64) -> bool {
 
 /// Counts from `gameinput::mouse`'s capture (`controls.ini`): the look's (`true`) while the
 /// title runs it, out of its menus, F10 and the weapon wheel; otherwise (`false`) the caller's stick
-/// has them. Marks the look captured, so [`take_delta`] hands them out.
+/// has them. Marks the look captured, so [`take_motion`] hands them out.
 pub fn feed(dx: i32, dy: i32) -> bool {
+    let now = now_us();
     if !installed()
         || crate::modules::gameinput::f10_open()
-        || !look_live(LAST_LOOK_US.load(Ordering::Relaxed), now_us())
-        || menu_or_paused().is_some()
-        || radial_wheel_active()
+        || !look_live(LAST_LOOK_US.load(Ordering::Relaxed), now)
+        || cached_hud_blocks_look(now)
     {
         return false;
     }
@@ -253,26 +490,33 @@ pub fn feed(dx: i32, dy: i32) -> bool {
     true
 }
 
-/// The counts for one run of the look on `block`.
-fn take_delta(block: usize) -> (i32, i32) {
+/// The filtered motion `(ex, ey, hold)` for one run of the look on `block`, shared across
+/// blending cameras in the same engine tick (`engine_ms`).
+fn take_motion(block: usize, engine_ms: u32) -> (f32, f32, f32) {
     let now = now_us();
     let last = LAST_LOOK_US.swap(now, Ordering::Relaxed);
-    if !CAPTURED.load(Ordering::Relaxed) || radial_wheel_active() || !look_live(last, now) {
-        RAW_DX.store(0, Ordering::Relaxed);
-        RAW_DY.store(0, Ordering::Relaxed);
-        return (0, 0);
+    if !CAPTURED.load(Ordering::Relaxed) || cached_radial_wheel(now) || !look_live(last, now) {
+        clear_smoother();
+        return (0.0, 0.0, 0.0);
     }
     let mut latch = LATCH.lock().unwrap_or_else(|e| e.into_inner());
-    let (last_block, last_us, last_dx, last_dy) = *latch;
-    if last_block != 0 && block != last_block && now.saturating_sub(last_us) < 1_500 {
-        return (last_dx, last_dy);
+    let elapsed_us = now.saturating_sub(latch.last_us);
+    if same_tick_blend(block, latch.last_block, engine_ms, latch.last_engine_ms, elapsed_us) {
+        return (latch.last_ex, latch.last_ey, latch.last_hold);
     }
     let dx = RAW_DX.swap(0, Ordering::AcqRel);
     let dy = RAW_DY.swap(0, Ordering::AcqRel);
-    *latch = (block, now, dx, dy);
+    let dt_us = now.saturating_sub(last);
+    let (ex, ey, hold) = latch.smoother.filter(smooth_mode(), dx, dy, dt_us, now);
+    latch.last_block = block;
+    latch.last_us = now;
+    latch.last_engine_ms = engine_ms;
+    latch.last_ex = ex;
+    latch.last_ey = ey;
+    latch.last_hold = hold;
     drop(latch);
-    evenness(dx, dy, now.saturating_sub(last));
-    (dx, dy)
+    evenness(dx, dy, dt_us);
+    (ex, ey, hold)
 }
 
 /// How evenly the mouse's counts reach the look, said every 600 runs when the mouse moved in
@@ -320,8 +564,7 @@ pub fn set_captured(hwnd: *mut std::ffi::c_void, on: bool) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{ClipCursor, GetClientRect};
     let was = CAPTURED.swap(on, Ordering::Relaxed);
     if !on {
-        RAW_DX.store(0, Ordering::Relaxed);
-        RAW_DY.store(0, Ordering::Relaxed);
+        clear_smoother();
         if was {
             // SAFETY: releases the clip.
             unsafe { ClipCursor(std::ptr::null()) };
@@ -1340,5 +1583,51 @@ mod tests {
         assert!(!look_live(1_000, 1_000 + STALE_US));
         // Without the hook (no title here) the counts stay the stick's.
         assert!(!feed(10, 10));
+    }
+
+    #[test]
+    fn motion_smoother_conserves_counts_and_snaps_on_reversal() {
+        let mut s = MotionSmoother::default();
+        let mut sum_x = 0.0f32;
+        let mut now = 100_000u64;
+        // Steady slow pan: 20 frames of +4 counts (240 counts/s).
+        for _ in 0..20 {
+            let (ex, _, hold) = s.filter(SmoothMode::Auto, 4, 0, 16_667, now);
+            assert!(hold > 0.0);
+            sum_x += ex;
+            now += 16_667;
+        }
+        // Let stop tail flush completely.
+        for _ in 0..20 {
+            let (ex, _, _) = s.filter(SmoothMode::Auto, 0, 0, 16_667, now);
+            sum_x += ex;
+            now += 16_667;
+        }
+        assert!((sum_x - 80.0).abs() < 1e-3, "exact conservation violated: {sum_x}");
+        // Direction reversal snaps 100% immediately (0 lag).
+        let (e1, _, _) = s.filter(SmoothMode::Auto, 4, 0, 16_667, now);
+        assert!(e1 < 4.0);
+        now += 16_667;
+        let (e2, _, _) = s.filter(SmoothMode::Auto, -5, 0, 16_667, now);
+        assert!((e1 + e2 - (-1.0)).abs() < 1e-4, "reversal did not flush remainder: e1={e1}, e2={e2}");
+    }
+
+    #[test]
+    fn same_tick_blend_matches_engine_time_and_respects_cap() {
+        assert!(same_tick_blend(0x2000, 0x1000, 5000, 5000, 20_000));
+        assert!(!same_tick_blend(0x2000, 0x1000, 5000, 5000, BLEND_MAX_US));
+        assert!(!same_tick_blend(0x1000, 0x1000, 5000, 5000, 1_000));
+        assert!(same_tick_blend(0x2000, 0x1000, 0, 0, 1_000));
+        assert!(!same_tick_blend(0x2000, 0x1000, 5016, 5000, 10_000));
+    }
+
+    #[test]
+    fn smooth_mode_parses_modes() {
+        assert_eq!(SmoothMode::parse(None), SmoothMode::Auto);
+        assert_eq!(SmoothMode::parse(Some("auto")), SmoothMode::Auto);
+        assert_eq!(SmoothMode::parse(Some("off")), SmoothMode::Off);
+        assert_eq!(SmoothMode::parse(Some("raw")), SmoothMode::Off);
+        assert_eq!(SmoothMode::parse(Some("0")), SmoothMode::Off);
+        assert_eq!(SmoothMode::parse(Some("0.75")), SmoothMode::Fixed(0.75));
     }
 }

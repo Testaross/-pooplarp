@@ -100,6 +100,7 @@ $extra = [ordered]@{
     depth_of_field = @{ default = 'on'; values = @('on', 'off'); sets = @{ 'off' = @('LARP_NO_DOF', '1') } }
     controls_profile = @{ default = 'default'; values = @('default', 'alternative'); sets = @{ 'alternative' = @('LARP_CONTROLS_PROFILE', 'alternative') } }
     mouse_look = @{ default = 'direct'; values = @('direct', 'stick'); sets = @{ 'stick' = @('LARP_MOUSE_MODE', 'stick') } }
+    mouse_smooth = @{ default = 'auto'; values = @('auto', 'off'); sets = @{ 'auto' = @('LARP_MOUSE_SMOOTH', 'auto'); 'off' = @('LARP_MOUSE_SMOOTH', 'off') } }
     mouse_sensitivity = @{ default = 'default'; values = @('0.1', '0.25', '0.5', '0.75', 'default', '1.25', '1.5', '2', '3'); sets = @{ '0.1' = @('LARP_MOUSE_SENS', '0.1'); '0.25' = @('LARP_MOUSE_SENS', '0.25'); '0.5' = @('LARP_MOUSE_SENS', '0.5'); '0.75' = @('LARP_MOUSE_SENS', '0.75'); '1.25' = @('LARP_MOUSE_SENS', '1.25'); '1.5' = @('LARP_MOUSE_SENS', '1.5'); '2' = @('LARP_MOUSE_SENS', '2'); '3' = @('LARP_MOUSE_SENS', '3') } }
     mouse_invert = @{ default = 'off'; values = @('off', 'on'); sets = @{ 'on' = @('LARP_MOUSE_INVERT_Y', '1') } }
     vehicle_camera = @{ default = 'auto'; values = @('auto', 'off', 'on'); sets = @{ 'off' = @('LARP_VEHICLE_AUTO_CENTER', 'off'); 'on' = @('LARP_VEHICLE_AUTO_CENTER', 'on') } }

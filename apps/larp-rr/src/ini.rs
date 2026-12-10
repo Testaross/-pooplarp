@@ -565,6 +565,16 @@ pub const OPTIONS: &[OptionDef] = &[
         ],
     },
     OptionDef {
+        key: "mouse_smooth",
+        label: "Mouse Anti-Judder",
+        default: "auto",
+        about: "Lossless adaptive anti-judder filter (LarpCeption) that removes micro-judder on slow pans while keeping 0 ms lag on fast flicks and reversals. Set Off for pure raw per-frame counts.",
+        values: &[
+            ("auto", "Auto (Lossless Anti-Judder)", Some(("LARP_MOUSE_SMOOTH", "auto"))),
+            ("off", "Off (Pure Raw Counts)", Some(("LARP_MOUSE_SMOOTH", "off"))),
+        ],
+    },
+    OptionDef {
         key: "mouse_sensitivity",
         label: "Mouse Sensitivity",
         default: "default",
