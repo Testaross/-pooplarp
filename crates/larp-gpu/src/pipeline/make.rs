@@ -675,7 +675,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                     // `LARP_ASYNC_PIPELINES=1`) so background workers compile them
                     // without multi-second driving stalls.
                     let async_ok = should_skip_wait_in_play(
-                        p.lasting(),
+                        p.lasting() || cull,
                         world_loaded(),
                         p.dropped_once.load(Ordering::Relaxed),
                         async_pipelines_opt_in(),
@@ -687,7 +687,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                     }
                 } else {
                     wait(p, frame);
-                    if p.made.get().is_none() && p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
+                    if p.made.get().is_none() && (p.lasting() || cull) && p.asked.load(Ordering::Relaxed) == frame {
                         wait_lasting(p, frame);
                     }
                 }
