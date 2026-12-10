@@ -36,6 +36,16 @@ pub const OPTIONS: &[OptionDef] = &[
         ],
     },
     OptionDef {
+        key: "extra_cpu_opt",
+        label: "Extra CPU Optimizations",
+        default: "off",
+        about: "Enables LarpCeption CPU optimizations (native-Rust recompilation of hot CPU functions, task-graph worker wake, SysDependency user-space futex, AVX2 BCPack decompression, and 16-bit record-set overflow guard). Off by default; turn On to test whether these switches improve CPU performance on your system.",
+        values: &[
+            ("off", "Off (Default)", None),
+            ("on", "On (LarpCeption)", Some(("LARP_EXTRA_CPU_OPT", "1"))),
+        ],
+    },
+    OptionDef {
         key: "movies",
         label: "Intro & Cutscene Videos",
         default: "play",

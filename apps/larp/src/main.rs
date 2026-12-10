@@ -280,6 +280,25 @@ fn default_switches() {
             unsafe { std::env::set_var(name, value) };
         }
     }
+    // Optional LarpCeption CPU optimization bundle (`LARP_EXTRA_CPU_OPT=1`, off by default).
+    if std::env::var("LARP_EXTRA_CPU_OPT")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    {
+        const EXTRA_CPU_SWITCHES: &[(&str, &str)] = &[
+            ("LARP_RECOMP", "1"),
+            ("LARP_JOIN_WAKE", "1"),
+            ("LARP_JOB_FUTEX", "1"),
+            ("LARP_RECSET_GUARD", "1"),
+            ("LARP_BCPACK_AVX2", "1"),
+        ];
+        for &(name, value) in EXTRA_CPU_SWITCHES {
+            if wanted(name) {
+                // SAFETY: single-threaded startup before any threads or env readers start.
+                unsafe { std::env::set_var(name, value) };
+            }
+        }
+    }
     // The file next to the executable when there is one, else the cache folder's (`LARP_CACHE_DIR`, else
     // `%LOCALAPPDATA%/larp/cache`, as the other caches): game-derived data, kept outside the source tree.
     let beside = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.join(PIPE_PRELOAD_FILE)));

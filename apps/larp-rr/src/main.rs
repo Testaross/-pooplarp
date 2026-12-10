@@ -96,6 +96,7 @@ const PAGES: &[&[Item]] = &[
         Item::ClearShaderCache,
         Item::SkipIntro,
         Item::Opt("warm_up"),
+        Item::Opt("extra_cpu_opt"),
         Item::Opt("movies"),
         Item::Opt("priority"),
         Item::Opt("trainer"),

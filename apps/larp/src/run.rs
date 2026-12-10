@@ -212,6 +212,11 @@ pub fn run(
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::streamed_final(&hash, image.base());
     larp_hle::mouselook::install_for(&hash, image.base());
+    // Optional LarpCeption CPU optimizations (enabled via LARP_EXTRA_CPU_OPT=1):
+    // joinwake installs before sysdep_futex so it byte-verifies 0x4da4240 cleanly first.
+    // SAFETY: mapped title image; no title thread runs yet.
+    unsafe { larp_hle::joinwake::install(&hash, image.base()) };
+    crate::hooks::sysdep_futex(&hash, image.base());
     crate::hooks::render_phases(&hash, image.base());
     crate::hooks::render_phases_create(&hash, image.base());
     crate::hooks::reflex(&hash, image.base());
@@ -233,6 +238,25 @@ pub fn run(
     crate::hooks::speech(&hash, image.base());
     crate::hooks::video_planes(&hash, image.base());
     crate::heap_events::heap_events(&hash, image.base());
+    // Optional LarpCeption 16-bit record-set overflow guard and pure-CPU surgical native-Rust
+    // recompilation (off by default; enabled via LARP_EXTRA_CPU_OPT=1).
+    {
+        let known = larp_game::hooks::hooks(&hash).is_some();
+        let size = image.info().size_of_image as usize;
+        // SAFETY: mapped title image of `size` bytes; no title thread runs yet.
+        unsafe { larp_hle::recguard::install(image.base(), size, known) };
+        if known {
+            let _recomp = unsafe {
+                larp_recomp::apply_asked(
+                    image.base(),
+                    size,
+                    0,
+                    256,
+                    larp_recomp::mem::Callbacks::default(),
+                )
+            };
+        }
+    }
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
