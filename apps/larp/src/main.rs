@@ -213,6 +213,13 @@ fn parse_budget_mb(value: &str) -> Result<u64, String> {
 }
 
 fn main() -> Result<()> {
+    #[cfg(all(windows, feature = "zen3-defaults"))]
+    for key in ["LARP_FP16_FULL", "LARP_TEXHEAP_FIT", "LARP_REAPER_NORMAL_PRIORITY", "LARP_CULL_FIRST"] {
+        if std::env::var_os(key).is_none() {
+            // SAFETY: Windows supports concurrent environment access.
+            unsafe { std::env::set_var(key, "1") };
+        }
+    }
     agility::choose();
     larp_core::logging::init();
     larp_tracy::thread_name("larp-main");

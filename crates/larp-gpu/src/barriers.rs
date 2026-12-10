@@ -1635,7 +1635,7 @@ pub(crate) mod stats {
 }
 
 #[cfg(test)]
-mod tests {
+mod window_visibility_tests {
     use super::*;
 
     #[test]

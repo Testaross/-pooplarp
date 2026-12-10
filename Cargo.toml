@@ -89,5 +89,7 @@ inherits = "release"
 # Pair with RUSTFLAGS="-C target-cpu=znver3" when building for that CPU.
 [profile.zen3]
 inherits = "release"
+opt-level = 3
+debug = 2
 lto = "fat"
 codegen-units = 1
