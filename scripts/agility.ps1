@@ -12,8 +12,8 @@ $want = [ordered]@{
     'D3D12Core.dll'      = '70A6D47D335B4A15180544C01A35B84474522A369DC582D85FE057313A3AEAA0'
     'd3d12SDKLayers.dll' = '3140822F550003D322B0A0681E0C40AF7364C561296A1D7EEB96B3258C9CD32D'
 }
-# Beside bandaid.exe: bin\D3D12 in a release, target\release\D3D12 in a source tree.
-$to = if (Test-Path (Join-Path $PSScriptRoot 'bandaid.exe')) { Join-Path $PSScriptRoot 'D3D12' } else { Join-Path $here 'target\release\D3D12' }
+# Beside larp.exe / bandaid.exe: bin\D3D12 in a release, target\release\D3D12 in a source tree.
+$to = if ((Test-Path (Join-Path $PSScriptRoot 'larp.exe')) -or (Test-Path (Join-Path $PSScriptRoot 'bandaid.exe'))) { Join-Path $PSScriptRoot 'D3D12' } else { Join-Path $here 'target\release\D3D12' }
 
 function Test-Runtime {
     foreach ($name in $want.Keys) {
