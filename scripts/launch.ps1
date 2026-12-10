@@ -65,6 +65,7 @@ $opt = @{
 
 # Table of options shared with larp-rr.exe (apps\larp-rr\src\ini.rs) and bandaid-launcher.
 $extra = [ordered]@{
+    pipeline_compile = @{ default = 'async'; values = @('async', 'safe', 'sync'); sets = @{ 'safe' = @('LARP_COMPILE_ASYNC', 'off'); 'sync' = @('LARP_COMPILE_ASYNC', 'off', 'LARP_PIPE_SKIP', 'off') } }
     extra_cpu_opt = @{ default = 'off'; values = @('off', 'on'); sets = @{ 'on' = @('LARP_EXTRA_CPU_OPT', '1') } }
     vsync = @{ default = 'off'; values = @('off', 'no-tearing', 'on'); sets = @{ 'no-tearing' = @('LARP_VSYNC', 'no-tearing'); 'on' = @('LARP_VSYNC', 'on') } }
     first_person = @{ default = 'default'; values = @('default', 'off', 'on'); sets = @{ 'off' = @('LARP_FIRST_PERSON', '0'); 'on' = @('LARP_FIRST_PERSON', '1') } }

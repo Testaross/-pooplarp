@@ -25,6 +25,17 @@ pub const OPTIONS: &[OptionDef] = &[
         ],
     },
     OptionDef {
+        key: "pipeline_compile",
+        label: "Pipeline Compilation Mode",
+        default: "async",
+        about: "Controls what happens when an uncached shader pipeline is hit during gameplay. Async (default) compiles in the background with no freezes; Safe Async waits on occlusion/UAV draws; Sync / Wait (LarpCity style) stalls briefly to compile up front with zero pop-in or missing meshes/lighting.",
+        values: &[
+            ("async", "Async (No Stutter — Default)", None),
+            ("safe", "Safe Async (Wait Occlusion/UAV)", Some(("LARP_COMPILE_ASYNC", "off"))),
+            ("sync", "Sync / Wait (No Pop-In)", Some(("LARP_COMPILE_ASYNC", "off"))),
+        ],
+    },
+    OptionDef {
         key: "priority",
         label: "Process Priority",
         default: "normal",
@@ -825,6 +836,9 @@ impl Ini {
             if let Some((_, _, Some((ek, ev)))) = opt.values.iter().find(|(v, _, _)| v.eq_ignore_ascii_case(&cur)) {
                 set_env(ek, (*ev).to_owned());
             }
+        }
+        if self.get("pipeline_compile").eq_ignore_ascii_case("sync") {
+            set_env("LARP_PIPE_SKIP", "off".to_owned());
         }
 
         envs
