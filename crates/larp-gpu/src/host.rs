@@ -7647,6 +7647,63 @@ fn stale_under_flights(runs: &[&HostList]) -> bool {
     spans.iter().any(|(shadow, from, to)| shadow.merge_under_writes(*from, *to - *from, &mut runs_left))
 }
 
+/// P9 experiment: keep the existing FIFO landing order, but only wait for
+/// in-flight writes touching the ranges refreshed by this submission.
+/// Unknown work (Step::Run) still requires the original full drain.
+fn scoped_stale_ranges(runs: &[&HostList]) -> Option<Vec<(usize, usize)>> {
+    let mut ranges = Vec::new();
+    for list in runs {
+        for step in &list.deferred().copies {
+            match step {
+                Step::Refresh(_, address, len, _) | Step::Exact(_, address, len, _) => {
+                    let end = address.checked_add(*len)?;
+                    if *address < end {
+                        ranges.push((*address, end));
+                    }
+                }
+                Step::Run(_) => return None,
+                _ => {}
+            }
+        }
+    }
+    if ranges.is_empty() {
+        return None;
+    }
+    join_ranges(&mut ranges, std::iter::empty());
+    Some(ranges)
+}
+
+fn scoped_stale_ready(written: &[(usize, usize)], ranges: &[(usize, usize)]) -> bool {
+    !ranges.iter().any(|&(a, b)| touches(written, a, b))
+}
+
+fn scoped_stale_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_P9_SCOPED_STALE").as_deref() == Ok("1");
+        tracing::info!(on, "P9: dependency-scoped stale waits");
+        on
+    })
+}
+
+#[cfg(test)]
+mod p9_scoped_stale_tests {
+    use super::scoped_stale_ready;
+
+    #[test]
+    fn unrelated_flight_can_remain_pending() {
+        assert!(scoped_stale_ready(&[(0x1000, 0x2000)], &[(0x2000, 0x3000)]));
+    }
+
+    #[test]
+    fn overlapping_and_aliased_ranges_keep_waiting() {
+        let written = [(0x1000, 0x2000), (0x4000, 0x5000)];
+        assert!(!scoped_stale_ready(&written, &[(0x1fff, 0x2001)]));
+        assert!(!scoped_stale_ready(&written, &[(0x2000, 0x3000), (0x4000, 0x4001)]));
+        assert!(scoped_stale_ready(&[], &[(0x1000, 0x2000)]));
+    }
+}
+
 /// A fence signal on a queue ([`late`]): goes behind the flights in the
 /// air, if there are any, and is set when they are settled. Whether it
 /// did; if not the caller sets the fence now.
@@ -12293,9 +12350,30 @@ impl Host {
                         self.flush_prelude_sends(prelude);
                     }
                     let settling = std::time::Instant::now();
-                    self.settle(&mut submitted, WHY_STALE);
+                    // LINE.written includes the relay's in-hand flight until
+                    // copy-back completes. Holding submitted prevents a new
+                    // flight from being published while we check its ranges.
+                    // Do not release the global submission lock in this first
+                    // experiment: snapshots and upload state still share it.
+                    if scoped_stale_enabled() {
+                        if let Some(needed) = scoped_stale_ranges(runs) {
+                            relay_wait(WHY_STALE, |line| scoped_stale_ready(&line.written, &needed));
+                            crate::watch::ask_once(ranges);
+                            // Recheck the real shadow state; if the range proof
+                            // was insufficient, keep the established full drain.
+                            if stale_under_flights(runs) {
+                                self.settle(&mut submitted, WHY_STALE);
+                                crate::watch::ask_once(ranges);
+                            }
+                        } else {
+                            self.settle(&mut submitted, WHY_STALE);
+                            crate::watch::ask_once(ranges);
+                        }
+                    } else {
+                        self.settle(&mut submitted, WHY_STALE);
+                        crate::watch::ask_once(ranges);
+                    }
                     settled += settling.elapsed();
-                    crate::watch::ask_once(ranges);
                 }
             });
         }
