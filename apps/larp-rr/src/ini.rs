@@ -107,6 +107,17 @@ pub const OPTIONS: &[OptionDef] = &[
         ],
     },
     OptionDef {
+        key: "vsync",
+        label: "V-Sync / Tearing Control",
+        default: "off",
+        about: "Controls DXGI swap-chain sync and tearing. Off (default) allows VRR/G-Sync tearing for lowest latency. Use No Tearing or Full V-Sync if DLSS Frame Generation flickers in focused fullscreen/borderless.",
+        values: &[
+            ("off", "Off (Allow Tearing / VRR)", None),
+            ("no-tearing", "No Tearing (FG Anti-Flicker)", Some(("LARP_VSYNC", "no-tearing"))),
+            ("on", "On (Full V-Sync)", Some(("LARP_VSYNC", "on"))),
+        ],
+    },
+    OptionDef {
         key: "hdr",
         label: "HDR10 Output",
         default: "off",

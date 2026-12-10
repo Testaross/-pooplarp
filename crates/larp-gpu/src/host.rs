@@ -13201,15 +13201,47 @@ const BUFFERS: u32 = 2;
 /// window as on the whole screen. Set where the swap chain is made.
 static TEARING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// `LARP_VSYNC`: `0` = off (allow tearing / VRR, default), `1` = no-tearing
+/// (`Present(0, 0)` without `ALLOW_TEARING`, avoids DirectFlip/VRR tearing
+/// flicker), `2` = on (`Present(1, 0)` full V-Sync, eliminates G-Sync/OLED
+/// flicker with DLSS Frame Generation).
+fn parse_vsync(raw: Option<&str>) -> u8 {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("on" | "1" | "true" | "vsync") => 2,
+        Some("no-tearing" | "no_tearing" | "notearing" | "sync0" | "fg") => 1,
+        _ => 0,
+    }
+}
+
+fn vsync_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = parse_vsync(std::env::var("LARP_VSYNC").ok().as_deref());
+        match mode {
+            1 => tracing::info!("swap chain: tearing disabled (LARP_VSYNC=no-tearing; Present(0, 0))"),
+            2 => tracing::info!("swap chain: V-Sync enabled (LARP_VSYNC=on; Present(1, 0))"),
+            _ => {}
+        }
+        mode
+    })
+}
+
 /// The swap chain's flags, at its making and at every resize (which must
 /// name them again).
 fn swap_chain_flags() -> DXGI_SWAP_CHAIN_FLAG {
     if TEARING.load(Ordering::Relaxed) { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING } else { DXGI_SWAP_CHAIN_FLAG(0) }
 }
 
-/// The flags of a present at interval 0 ([`TEARING`]).
-pub(crate) fn present_flags() -> DXGI_PRESENT {
-    if TEARING.load(Ordering::Relaxed) { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) }
+/// The `(SyncInterval, Flags)` pair for `IDXGISwapChain::Present`.
+pub(crate) fn present_params() -> (u32, DXGI_PRESENT) {
+    match vsync_mode() {
+        2 => (1, DXGI_PRESENT(0)),
+        1 => (0, DXGI_PRESENT(0)),
+        _ => {
+            let flags = if TEARING.load(Ordering::Relaxed) { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) };
+            (0, flags)
+        }
+    }
 }
 
 struct Presenter {
@@ -13856,9 +13888,10 @@ impl Host {
             settle_now(WHY_SYNC);
             crate::dlssfg::before_resize();
             // SAFETY: no back buffer is held; every submission was waited for.
+            let buffers = BUFFERS.max(crate::dlssfg::swap_chain_buffers());
             let resized = unsafe {
                 p.swap_chain
-                    .ResizeBuffers(BUFFERS, width, height, format, swap_chain_flags())
+                    .ResizeBuffers(buffers, width, height, format, swap_chain_flags())
             };
             match resized {
                 Ok(()) => {
@@ -14009,7 +14042,8 @@ impl Host {
             {
                 let _zone = larp_tracy::zone!("swap chain Present");
                 let called = std::time::Instant::now();
-                presented(p.swap_chain.Present(0, present_flags()));
+                let (sync_interval, flags) = present_params();
+                presented(p.swap_chain.Present(sync_interval, flags));
                 crate::skodar::presented();
                 // bandaid: how DXGI says the frames reach the screen, asked once a logged line.
                 crate::front::presented(&p.swap_chain);
@@ -14054,7 +14088,7 @@ impl Host {
                     std::mem::size_of::<windows::core::BOOL>() as u32,
                 )
             });
-            TEARING.store(asked.is_ok() && tearing.as_bool(), Ordering::Relaxed);
+            TEARING.store(vsync_mode() == 0 && asked.is_ok() && tearing.as_bool(), Ordering::Relaxed);
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,

@@ -65,6 +65,7 @@ $opt = @{
 
 # Table of options shared with larp-rr.exe (apps\larp-rr\src\ini.rs) and bandaid-launcher.
 $extra = [ordered]@{
+    vsync = @{ default = 'off'; values = @('off', 'no-tearing', 'on'); sets = @{ 'no-tearing' = @('LARP_VSYNC', 'no-tearing'); 'on' = @('LARP_VSYNC', 'on') } }
     first_person = @{ default = 'default'; values = @('default', 'off', 'on'); sets = @{ 'off' = @('LARP_FIRST_PERSON', '0'); 'on' = @('LARP_FIRST_PERSON', '1') } }
     hdr = @{ default = 'off'; values = @('off', 'on'); sets = @{ 'on' = @('LARP_HDR', '1') } }
     hud_placement = @{ default = 'default'; values = @('default', 'centered', 'edges'); sets = @{ 'centered' = @('LARP_HUD_PLACEMENT', 'centered'); 'edges' = @('LARP_HUD_PLACEMENT', 'screen edges') } }

@@ -107,6 +107,7 @@ const PAGES: &[&[Item]] = &[
         Item::Opt("frame_rate"),
         Item::Opt("resolution"),
         Item::Opt("display_mode"),
+        Item::Opt("vsync"),
         Item::Monitor,
         Item::Opt("hdr"),
         Item::Opt("first_person"),
@@ -1172,6 +1173,11 @@ impl Pad {
         Self { held: 0, repeat_at: None, connected: [false; 4], scanned: None }
     }
 
+    fn clear(&mut self) {
+        self.held = 0;
+        self.repeat_at = None;
+    }
+
     fn poll(&mut self, now: Instant) -> Vec<u16> {
         let scan = self.scanned.is_none_or(|t| now - t > Duration::from_secs(2));
         if scan {
@@ -1330,9 +1336,13 @@ fn run() -> windows::core::Result<()> {
                 break;
             }
 
-            for vk in pad.poll(Instant::now()) {
-                handle_key(&mut app, vk, hwnd);
-                dirty = true;
+            if !minimised && !app.game_running && GetForegroundWindow() == hwnd {
+                for vk in pad.poll(Instant::now()) {
+                    handle_key(&mut app, vk, hwnd);
+                    dirty = true;
+                }
+            } else {
+                pad.clear();
             }
 
             let drained: Vec<Ev> = EVENTS.with(|q| std::mem::take(&mut *q.borrow_mut()));
