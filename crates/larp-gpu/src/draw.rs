@@ -1065,6 +1065,48 @@ impl Built {
     }
 }
 
+/// `LARP_BIND_PREFETCH=1`: at a bind, before any of its stages, the records
+/// of the view tables its stages read are asked into the cache together
+/// ([`prefetch_tables`]): a list's build and walk read them one by one, each a
+/// wait on memory when another thread filled the table (the pieces' threads,
+/// `LARP_DEFER`). Said once when on.
+fn bind_prefetch() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        let on = std::env::var("LARP_BIND_PREFETCH").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("LARP_BIND_PREFETCH=1: a bind asks the records of its stages' view tables into the cache first");
+        }
+        on
+    });
+    *ON
+}
+
+/// The records of the view tables `p`'s stages read, from `roots`, asked
+/// into the cache ([`bind_prefetch`]): of each table, the entries its stage
+/// names and at least the first 8, at most 64. A hint only: nothing is read.
+fn prefetch_tables(p: &HostPipeline, roots: &[Root]) {
+    #[cfg(target_arch = "x86_64")]
+    for stage in &p.stages {
+        if !stage.plan.lists {
+            continue;
+        }
+        for tp in &stage.plan.tables {
+            let Some(&Root::Table(table)) = roots.get(usize::from(tp.slot)) else {
+                continue;
+            };
+            let end = table.saturating_add(tp.named.len().clamp(8, 64) as u64 * 32);
+            let mut at = table & !63;
+            while at < end {
+                // SAFETY: a prefetch is a hint; it reads nothing and faults on
+                // no address.
+                unsafe { std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(at as *const i8) };
+                let Some(next) = at.checked_add(64) else { break };
+                at = next;
+            }
+        }
+    }
+}
+
 impl SlotTable {
     fn forget(&mut self) {
         self.table = 0;
@@ -3521,6 +3563,9 @@ impl State {
             list.keep(&p.pso);
             list.keep(&p.root);
         }
+        if bind_prefetch() {
+            prefetch_tables(p, self.roots_ref(compute));
+        }
         for stage in &p.stages {
             let t = stage.translated();
             let plan = &stage.plan;
@@ -5262,30 +5307,27 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
         let ran = self.prepare_for(list, false, true)
-            && match list.list.cast::<ID3D12GraphicsCommandList6>() {
-                Ok(l6) => {
-                    #[cfg(feature = "diagnostics")]
-                    list.note_op(|| self.op_text(format!("mesh {x}"), false));
-                    #[cfg(not(feature = "diagnostics"))]
-                    list.note_program(|| self.program_text("mesh"));
-                    #[cfg(feature = "diagnostics")]
-                    self.draw_bytes(list, None);
-                    #[cfg(feature = "diagnostics")]
-                    let cells = self.cells_before(list);
-                    #[cfg(feature = "diagnostics")]
-                    let recorded = self.record_before(list, false, || format!("mesh {x}"));
-                    // SAFETY: an open list with everything set.
-                    unsafe { l6.DispatchMesh(x, 1, 1) };
-                    #[cfg(feature = "diagnostics")]
-                    crate::passrec::after(list, recorded);
-                    #[cfg(feature = "diagnostics")]
-                    self.cells_after(list, cells);
-                    #[cfg(feature = "diagnostics")]
-                    self.note_views(list, false, None);
+            && {
+                #[cfg(feature = "diagnostics")]
+                list.note_op(|| self.op_text(format!("mesh {x}"), false));
+                #[cfg(not(feature = "diagnostics"))]
+                list.note_program(|| self.program_text("mesh"));
+                #[cfg(feature = "diagnostics")]
+                self.draw_bytes(list, None);
+                #[cfg(feature = "diagnostics")]
+                let cells = self.cells_before(list);
+                #[cfg(feature = "diagnostics")]
+                let recorded = self.record_before(list, false, || format!("mesh {x}"));
+                // SAFETY: an open list with everything set. List7 inherits DispatchMesh.
+                unsafe { list.list7.DispatchMesh(x, 1, 1) };
+                #[cfg(feature = "diagnostics")]
+                crate::passrec::after(list, recorded);
+                #[cfg(feature = "diagnostics")]
+                self.cells_after(list, cells);
+                #[cfg(feature = "diagnostics")]
+                self.note_views(list, false, None);
                     DRAWN.fetch_add(1, Ordering::Relaxed);
                     true
-                }
-                Err(_) => false,
             };
         self.queried(list, ran);
         if !ran {

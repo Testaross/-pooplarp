@@ -1,0 +1,51 @@
+name: RC4 Zen 3 Windows
+on:
+  workflow_dispatch:
+  push:
+    branches: [overdrive/rc4-integration]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Prepare the pinned Rust toolchain and Windows SDK DXC
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $toolchain = ((Select-String -Path rust-toolchain.toml -Pattern '^channel\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value)
+          rustup toolchain install $toolchain --profile minimal --component llvm-tools
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "RUSTUP_TOOLCHAIN=$toolchain" >> $env:GITHUB_ENV
+          if (-not (Get-Command dxc.exe -ErrorAction SilentlyContinue)) {
+            $sdk = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
+            $dxc = Get-ChildItem $sdk -Recurse -Filter dxc.exe -ErrorAction SilentlyContinue |
+              Where-Object { $_.Directory.Name -eq 'x64' } |
+              Sort-Object FullName -Descending | Select-Object -First 1
+            if (-not $dxc) { throw 'Windows SDK dxc.exe not found' }
+            $dxc.DirectoryName >> $env:GITHUB_PATH
+          }
+      - name: Build Ryzen 5800X3D executable
+        shell: pwsh
+        env:
+          RUSTFLAGS: '-C target-cpu=znver3 -C target-feature=+avx2,+fma,+bmi2'
+          CC_x86_64_pc_windows_msvc: clang-cl
+          CXX_x86_64_pc_windows_msvc: clang-cl
+          CFLAGS_x86_64_pc_windows_msvc: '/O2 /clang:-march=znver3'
+          CXXFLAGS_x86_64_pc_windows_msvc: '/O2 /clang:-march=znver3'
+        run: |
+          cargo build --locked --profile zen3 --target x86_64-pc-windows-msvc -p larp
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $out = 'target/x86_64-pc-windows-msvc/zen3'
+          New-Item -ItemType Directory -Path artifact
+          Copy-Item "$out/larp.exe", "$out/larp.pdb" -Destination artifact -ErrorAction Stop
+          Copy-Item target/shader-replace -Destination artifact -Recurse -ErrorAction Stop
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rc4-zen3-${{ github.sha }}
+          path: artifact/
+          if-no-files-found: error

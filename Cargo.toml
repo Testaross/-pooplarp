@@ -83,3 +83,12 @@ inherits = "release"
 # folder beside release and diag.
 [profile.tracy]
 inherits = "release"
+
+# Optional Ryzen Zen 3 optimized build, based on larp-zen3 eb0770f.
+# Pair with RUSTFLAGS="-C target-cpu=znver3" when building for that CPU.
+[profile.zen3]
+inherits = "release"
+opt-level = 3
+debug = 2
+lto = "fat"
+codegen-units = 1
