@@ -672,7 +672,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         match budgeted_wait(
             p.lasting() || cull,
             p.base.is_some(),
-            p.dropped_once.load(Ordering::Relaxed),
+            p.dropped_once.load(Ordering::Acquire),
             budget,
             quad_variant_waits(),
         ) {
@@ -688,11 +688,19 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                     // This pipeline has now lost a draw to the budget once;
                     // the next ask waits in full (below), so an unknown
                     // one-time draw can only be lost once, never forever.
-                    p.dropped_once.store(true, Ordering::Relaxed);
                     record_budget_miss(&p.budget_missed_frame, frame);
+                    p.dropped_once.store(true, Ordering::Release);
                 }
             }
             BudgetedWait::DefaultPath => {
+                // A peer may have published a budget miss after our initial
+                // same-frame check. Do not turn it into a full wait.
+                if !(p.lasting() || cull) && budget.is_some()
+                    && budget_missed_this_frame(&p.budget_missed_frame, frame)
+                {
+                    return p.made.get()?.as_ref();
+                }
+                if p.made.get().is_some() { return p.made.get()?.as_ref(); }
                 if waits_for_all() {
                     // Keep synchronous waits for every compute and skin-bake
                     // pipeline (`lasting()`) and during initial world load
