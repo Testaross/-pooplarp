@@ -69,6 +69,9 @@ pub(crate) struct Pending {
     /// one-time draw unknown to [`Pending::lasting`] can only be lost once
     /// per pipeline, not forever (#335).
     dropped_once: AtomicBool,
+    /// Latest miss in the explicitly enabled budget path, not a reason to
+    /// skip compute, skin bakes, cull work, or a later frame.
+    budget_missed_frame: AtomicU64,
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
@@ -105,6 +108,7 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
+            budget_missed_frame: AtomicU64::new(u64::MAX),
             base: None,
         }
     }
@@ -126,6 +130,7 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
+            budget_missed_frame: AtomicU64::new(u64::MAX),
             base: Some(base.clone()),
         }
     }
@@ -630,6 +635,12 @@ pub(crate) fn waiting() -> u64 {
     WAITING.load(Ordering::Relaxed)
 }
 
+/// Read-only lookup for diagnostic and query probes: no queue, no wait,
+/// and no consumption of the first-use skip.
+pub(crate) fn peek(p: &Pending) -> Option<&HostPipeline> {
+    p.made.get()?.as_ref()
+}
+
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
@@ -648,12 +659,21 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
+        // start() may have compiled synchronously if every worker failed to
+        // spawn. Never consume a skip or wait budget for a completed PSO.
+        if p.made.get().is_some() { return p.made.get()?.as_ref(); }
         let cull = p.shaders.iter().any(|s| s.cull) && crate::cullfirst::on();
+        let budget = pipeline_wait_budget();
+        if !(p.lasting() || cull) && budget.is_some()
+            && budget_missed_this_frame(&p.budget_missed_frame, frame)
+        {
+            return p.made.get()?.as_ref();
+        }
         match budgeted_wait(
             p.lasting() || cull,
             p.base.is_some(),
             p.dropped_once.load(Ordering::Relaxed),
-            pipeline_wait_budget(),
+            budget,
             quad_variant_waits(),
         ) {
             BudgetedWait::SkipQuadVariant => {
@@ -669,6 +689,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                     // the next ask waits in full (below), so an unknown
                     // one-time draw can only be lost once, never forever.
                     p.dropped_once.store(true, Ordering::Relaxed);
+                    record_budget_miss(&p.budget_missed_frame, frame);
                 }
             }
             BudgetedWait::DefaultPath => {
@@ -680,15 +701,12 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                     // 1-frame miss (`dropped_once`, or repeated async skips when
                     // `LARP_ASYNC_PIPELINES=1`) so background workers compile them
                     // without multi-second driving stalls.
-                    let async_ok = should_skip_wait_in_play(
+                    if !claim_async_skip(
                         p.lasting() || cull,
                         world_loaded(),
-                        p.dropped_once.load(Ordering::Relaxed),
+                        &p.dropped_once,
                         async_pipelines_opt_in(),
-                    );
-                    if async_ok {
-                        p.dropped_once.store(true, Ordering::Relaxed);
-                    } else {
+                    ) {
                         wait_for(p, frame);
                     }
                 } else {
@@ -752,6 +770,21 @@ fn quad_variant_waits() -> bool {
         }
         on
     })
+}
+
+// #1642/#1643: an opt-in budget miss must not turn a repeat in the same
+// frame into an unlimited wait. A later frame still uses the original
+// one-miss protection, unless the existing repeat opt-in is enabled.
+fn budget_missed_this_frame(missed: &AtomicU64, frame: u64) -> bool {
+    let previous = missed.load(Ordering::Acquire);
+    previous != u64::MAX && frame <= previous
+}
+
+fn record_budget_miss(missed: &AtomicU64, frame: u64) {
+    let frame = frame.min(u64::MAX - 1);
+    let _ = missed.fetch_update(Ordering::AcqRel, Ordering::Acquire, |previous| {
+        if previous == u64::MAX || frame > previous { Some(frame) } else { None }
+    });
 }
 
 fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
@@ -824,17 +857,25 @@ fn async_pipelines_opt_in() -> bool {
     })
 }
 
-fn should_skip_wait_in_play(lasting: bool, loaded: bool, dropped_once: bool, repeat_opt_in: bool) -> bool {
-    !lasting && loaded && (repeat_opt_in || !dropped_once)
+// #2673: the original load/store let several recording threads all claim
+// the one allowed default miss. Make the claim atomic; keep cull and lasting
+// pipelines on the full-wait path and repeated misses strictly opt-in.
+fn claim_async_skip(lasting: bool, loaded: bool, dropped_once: &AtomicBool, repeat_opt_in: bool) -> bool {
+    if lasting || !loaded { return false; }
+    if repeat_opt_in {
+        dropped_once.store(true, Ordering::Relaxed);
+        return true;
+    }
+    !dropped_once.swap(true, Ordering::AcqRel)
 }
 
 #[cfg(test)]
 mod world_load_tests {
     use super::{
         GAMEPLAY_FRAMES, NON_GAMEPLAY_WINDOWS, PHASES_DONE, note_gameplay_frames, note_non_gameplay_window,
-        should_skip_wait_in_play, world_loaded,
+        claim_async_skip, world_loaded,
     };
-    use std::sync::{Mutex, atomic::Ordering};
+    use std::sync::{Arc, Barrier, Mutex, atomic::{AtomicBool, AtomicUsize, Ordering}};
 
     static TEST_LOCK: Mutex<()> = Mutex::new(());
 
@@ -882,13 +923,33 @@ mod world_load_tests {
 
     #[test]
     fn pending_non_lasting_pipeline_bounds_drops_unless_opted_in() {
-        assert!(!should_skip_wait_in_play(false, false, false, false));
-        assert!(!should_skip_wait_in_play(true, true, false, true));
-        // Default: bounded to first miss (dropped_once == false), waits on second use.
-        assert!(should_skip_wait_in_play(false, true, false, false));
-        assert!(!should_skip_wait_in_play(false, true, true, false));
-        // Opt-in (LARP_ASYNC_PIPELINES=1): allows repeated async misses while pending.
-        assert!(should_skip_wait_in_play(false, true, true, true));
+        let flag = AtomicBool::new(false);
+        assert!(!claim_async_skip(false, false, &flag, false));
+        assert!(!claim_async_skip(true, true, &flag, true));
+        assert!(!flag.load(Ordering::Relaxed));
+        assert!(claim_async_skip(false, true, &flag, false));
+        assert!(!claim_async_skip(false, true, &flag, false));
+        assert!(claim_async_skip(false, true, &flag, true));
+    }
+
+    #[test]
+    fn concurrent_async_skip_has_one_winner() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let barrier = Arc::new(Barrier::new(8));
+        let winners = Arc::new(AtomicUsize::new(0));
+        let threads: Vec<_> = (0..8).map(|_| {
+            let flag = flag.clone();
+            let barrier = barrier.clone();
+            let winners = winners.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                if claim_async_skip(false, true, &flag, false) {
+                    winners.fetch_add(1, Ordering::Relaxed);
+                }
+            })
+        }).collect();
+        for t in threads { t.join().unwrap(); }
+        assert_eq!(winners.load(Ordering::Relaxed), 1);
     }
 }
 
@@ -2099,6 +2160,15 @@ fn start(p: &Arc<Pending>, priority: u8) {
         return;
     }
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    // The startup catalog is finite and must still be fully warmed. In play,
+    // defer speculative excess instead of growing an ever larger backlog.
+    // First use always enters the requested lane, regardless of this cap.
+    if priority == QUEUED && !compiler_loading()
+        && p.queue_state.load(Ordering::Relaxed) == NOT_QUEUED
+        && queue.queued.len().saturating_add(queue.compute_queued.len()) >= GAMEPLAY_SPECULATIVE_CAP
+    {
+        return;
+    }
     if let Some(new) = queue.push(p, priority) {
         if new {
             let waiting = WAITING.fetch_add(1, Ordering::Relaxed) + 1;
@@ -2114,12 +2184,17 @@ fn speculation_allowed(worker: usize, steady: usize, loading: bool, slow: bool) 
     loading || worker < if slow { steady.saturating_sub(1).max(1) } else { steady }
 }
 
+const GAMEPLAY_SPECULATIVE_CAP: usize = 4096;
+
+fn compiler_loading() -> bool {
+    holding_input() || AT_PHASES.load(Ordering::Relaxed)
+        || (!PHASES_DONE.load(Ordering::Relaxed) && GAMEPLAY_FRAMES.load(Ordering::Relaxed) < 120)
+}
+
 fn next(worker: usize, steady: usize) -> Arc<Pending> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        let loading = holding_input() || AT_PHASES.load(Ordering::Relaxed)
-            || (!PHASES_DONE.load(Ordering::Relaxed) && GAMEPLAY_FRAMES.load(Ordering::Relaxed) < 120)
-            || NON_GAMEPLAY_WINDOWS.load(Ordering::Relaxed) >= 3;
+        let loading = compiler_loading();
         let speculative = speculation_allowed(worker, steady, loading, SPECULATION_SLOW.load(Ordering::Relaxed));
         if let Some(p) = queue.pop_eligible(worker, speculative) {
             return p;
@@ -2925,6 +3000,17 @@ mod tests {
         assert!(Arc::ptr_eq(&queue.pop_eligible(7, false).unwrap(), &demand));
         assert!(queue.pop_eligible(7, false).is_none());
         assert!(Arc::ptr_eq(&queue.pop_eligible(0, true).unwrap(), &speculative));
+    }
+
+    #[test]
+    fn same_frame_budget_misses_do_not_regress() {
+        let missed = AtomicU64::new(u64::MAX);
+        assert!(!budget_missed_this_frame(&missed, 7));
+        record_budget_miss(&missed, 7);
+        assert!(budget_missed_this_frame(&missed, 7));
+        record_budget_miss(&missed, 6);
+        assert!(budget_missed_this_frame(&missed, 7));
+        assert!(!budget_missed_this_frame(&missed, 8));
     }
 
     #[test]
