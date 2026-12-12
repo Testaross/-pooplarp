@@ -297,8 +297,9 @@ impl Drop for InFlightGuard {
 /// threads on Windows and would cause priority-inversion starvation).
 #[inline]
 fn wait_in_flight(slot: usize) {
+    let sharded = shards_enabled();
     let busy = || IN_FLIGHT[slot].load(Ordering::SeqCst) != 0
-        || (shards_enabled() && SHARD_WRITING.iter().any(|w| w.0[slot].load(Ordering::SeqCst) != 0));
+        || (sharded && SHARD_WRITING.iter().any(|w| w.0[slot].load(Ordering::SeqCst) != 0));
     if !busy() {
         return;
     }
@@ -614,9 +615,7 @@ fn drain_feed(feed: &mut Feed, number: u64) -> (Vec<Queued>, Option<usize>) {
         Some(slot)
     };
     drop(held);
-    if shards_enabled() {
-        order_sharded(&mut queued, |q| q.seq);
-    }
+    // The caller owns the drained batch. Sorting does not need FEED or shard locks.
     (queued, slot)
 }
 
@@ -2066,12 +2065,17 @@ pub(crate) fn queued() -> bool {
 /// can batch them with disjoint `small_send` copies in one `copy_send` call.
 pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
     let _drain = DRAIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let (queued, buffer, wait_slot) = {
+    let (mut queued, buffer, wait_slot) = {
         let mut feed = feed();
         let buffer = feed.heap.as_ref()?.shadow.buffer.clone();
         let (queued, wait_slot) = drain_feed(&mut feed, number);
         (queued, buffer, wait_slot)
     };
+    // FEED and all shards are unlocked; preserve sequence ordering under DRAIN_LOCK.
+    // Writers in the next epoch can reserve uploads while this batch is sorted.
+    if shards_enabled() {
+        order_sharded(&mut queued, |q| q.seq);
+    }
     if let Some(slot) = wait_slot {
         wait_in_flight(slot);
     }
