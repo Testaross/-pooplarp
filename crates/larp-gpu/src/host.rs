@@ -6123,8 +6123,9 @@ fn inflight_tickets_landed(plans: &[&CardPlan]) {
 /// first flight it has not run. A later flight never lands before an
 /// earlier one, whichever queue each ran on, and what follows a flight (its
 /// bottom-of-pipe writes, signals) never before the flight.
-fn landable(line: &[Option<(usize, u64)>], completed: [u64; 2]) -> usize {
-    line.iter().position(|f| f.is_some_and(|(q, f)| f > completed[q])).unwrap_or(line.len())
+fn landable(line: impl IntoIterator<Item = Option<(usize, u64)>>, completed: [u64; 2]) -> usize {
+    // Stop at the first unfinished flight without allocating or walking the tail.
+    line.into_iter().take_while(|f| !f.is_some_and(|(q, f)| f > completed[q])).count()
 }
 
 /// For one plan of copies in the card's memory, with [`late`]: `flags`
@@ -7611,14 +7612,19 @@ fn touches_other(
 fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = (usize, usize)>) {
     ranges.extend(more.into_iter().filter(|r| r.0 < r.1));
     ranges.sort_unstable();
-    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for &(from, to) in ranges.iter() {
-        match out.last_mut() {
-            Some(last) if from <= last.1 => last.1 = last.1.max(to),
-            _ => out.push((from, to)),
+    // Compact the sorted ranges in place; preserve the allocation on hot paths.
+    let mut kept = 0;
+    for i in 0..ranges.len() {
+        let (from, to) = ranges[i];
+        if kept != 0 && from <= ranges[kept - 1].1 {
+            let last = &mut ranges[kept - 1];
+            last.1 = last.1.max(to);
+        } else {
+            ranges[kept] = (from, to);
+            kept += 1;
         }
     }
-    *ranges = out;
+    ranges.truncate(kept);
 }
 
 /// `(owner, from, to)` ranges joined per `owner` where they overlap or touch.
@@ -7628,14 +7634,52 @@ fn join_copy_ranges(
 ) {
     ranges.extend(more.into_iter().filter(|r| r.1 < r.2));
     ranges.sort_unstable();
-    let mut out: Vec<(usize, usize, usize)> = Vec::with_capacity(ranges.len());
-    for &(owner, from, to) in ranges.iter() {
-        match out.last_mut() {
-            Some(last) if last.0 == owner && from <= last.2 => last.2 = last.2.max(to),
-            _ => out.push((owner, from, to)),
+    let mut kept = 0;
+    for i in 0..ranges.len() {
+        let (owner, from, to) = ranges[i];
+        if kept != 0 && ranges[kept - 1].0 == owner && from <= ranges[kept - 1].2 {
+            let last = &mut ranges[kept - 1];
+            last.2 = last.2.max(to);
+        } else {
+            ranges[kept] = (owner, from, to);
+            kept += 1;
         }
     }
-    *ranges = out;
+    ranges.truncate(kept);
+}
+
+#[cfg(test)]
+mod p10_relay_range_tests {
+    use super::{join_copy_ranges, join_ranges, landable};
+
+    #[test]
+    fn relay_stops_before_first_unfinished_flight_even_if_later_queue_is_ready() {
+        let mut visited = 0;
+        let flights = [None, Some((0, 2)), None, Some((1, 5)), Some((0, 1)), None];
+        let n = landable(flights.into_iter().inspect(|_| visited += 1), [2, 4]);
+        assert_eq!(n, 3);
+        assert_eq!(visited, 4);
+        assert_eq!(landable(flights, [2, 5]), flights.len());
+        assert_eq!(landable([Some((0, 1))], [0, 0]), 0);
+        assert_eq!(landable(std::iter::empty(), [0, 0]), 0);
+    }
+
+    #[test]
+    fn range_compaction_merges_touching_overlaps_without_reallocating() {
+        let mut ranges = Vec::with_capacity(16);
+        ranges.extend([(7, 10), (1, 3), (3, 8), (20, 24)]);
+        let ptr = ranges.as_ptr();
+        join_ranges(&mut ranges, [(2, 4), (24, 25), (30, 30)]);
+        assert_eq!(ranges, [(1, 10), (20, 25)]);
+        assert_eq!(ranges.as_ptr(), ptr);
+    }
+
+    #[test]
+    fn copy_ranges_do_not_merge_different_owners() {
+        let mut ranges = vec![(2, 1, 4), (1, 4, 8), (1, 1, 4)];
+        join_copy_ranges(&mut ranges, [(2, 3, 6), (1, 10, 12)]);
+        assert_eq!(ranges, [(1, 1, 8), (1, 10, 12), (2, 1, 6)]);
+    }
 }
 
 /// Whether anything is in the air.
@@ -8146,20 +8190,19 @@ fn relay_worker() {
                     line = RELAY_MOVED.wait(line).unwrap_or_else(|e| e.into_inner());
                     continue;
                 }
-                let fences: Vec<Option<(usize, u64)>> = line
-                    .line
-                    .iter()
-                    .map(|l| match l {
-                        Late::Run(flight) => Some((flight.queue, flight.fence)),
-                        _ => None,
-                    })
-                    .collect();
                 // SAFETY: plain queries.
                 let completed = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
-                let n = landable(&fences, completed);
+                let n = landable(line.line.iter().map(|l| match l {
+                    Late::Run(flight) => Some((flight.queue, flight.fence)),
+                    _ => None,
+                }), completed);
                 if n == 0 {
                     // The first thing is a flight the card has not run.
-                    break Err(fences[0].unwrap_or((crate::queues::GRAPHICS, 0)));
+                    let fence = match &line.line[0] {
+                        Late::Run(flight) => (flight.queue, flight.fence),
+                        _ => (crate::queues::GRAPHICS, 0),
+                    };
+                    break Err(fence);
                 }
                 line.settling = true;
                 let items: Vec<Late> = line.line.drain(..n).collect();
