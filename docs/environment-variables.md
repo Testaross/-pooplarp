@@ -197,3 +197,5 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
 `LARP_BUFOBJ_DIRTY=1` (experimental, off by default) enables bounded CPU mirrors for GPU-read-only dynamic buffer objects and uploads only changed byte spans. Full copies remain the fallback; the mirror budget is 64 MiB. Runtime-only, no shader cache identity change.
 
 `LARP_PIPELINE_WAIT_DROPS=<N>` (default 1) limits distinct title-frame budget misses for non-lasting, non-cull graphics pipelines when `LARP_PIPELINE_WAIT_MS` is enabled. Repeated calls in a frame count once. Values greater than one are experimental and can temporarily omit draws; compute and lasting pipelines retain full waits. Runtime-only.
+
+`LARP_P9_SCOPED_STALE=1` (P10 development, default off): wait for pending GPU writes overlapping the refresh/exact address ranges rather than fully draining unrelated flights on WHY_STALE. Preserves FIFO landing and submission serialization, rechecks shadow state, and falls back to full drain when dependency proof is insufficient. Evaluate in isolation; not a verified FPS improvement.
