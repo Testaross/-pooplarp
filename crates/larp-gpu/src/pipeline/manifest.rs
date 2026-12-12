@@ -48,7 +48,8 @@ const RECORD: usize = 32;
 
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging and this switch itself.
-const RUNTIME_ONLY: [&str; 19] = [
+const RUNTIME_ONLY: [&str; 20] = [
+    "LARP_PIPELINE_WAIT_DROPS",
     "LARP_BUFOBJ_DIRTY",
     "LARP_GPU_DETILE",
     "LARP_OPT_RECORD_PRIORITY",

@@ -38,6 +38,67 @@ use std::time::{Duration, Instant};
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
 
+/// Tracks how many distinct title frames have budget-dropped a pending pipeline.
+/// Multiple `ready()` calls (or concurrent recording threads) in the same frame
+/// count at most once, so an exhausted per-frame wait budget cannot burn all
+/// `LARP_PIPELINE_WAIT_DROPS` retries inside one frame.
+///
+/// Packs `(last_frame, count)` into a single `AtomicU64` (`[63:16]` = 48-bit
+/// frame number with `UNSET_FRAME` sentinel, `[15:0]` = 16-bit saturating drop
+/// count) so concurrent `snapshot()` / `record()` calls across frame boundaries
+/// are strictly linearizable.
+struct FrameDropTracker {
+    state: AtomicU64,
+}
+
+impl FrameDropTracker {
+    const COUNT_BITS: u32 = 16;
+    const COUNT_MASK: u64 = (1u64 << Self::COUNT_BITS) - 1;
+    const UNSET_FRAME: u64 = (1u64 << (64 - Self::COUNT_BITS)) - 1;
+    const MAX_FRAME: u64 = Self::UNSET_FRAME - 1;
+    const EMPTY: u64 = Self::UNSET_FRAME << Self::COUNT_BITS;
+
+    const fn new() -> Self {
+        Self { state: AtomicU64::new(Self::EMPTY) }
+    }
+
+    #[inline]
+    fn pack(frame: u64, count: u16) -> u64 {
+        (frame.min(Self::MAX_FRAME) << Self::COUNT_BITS) | u64::from(count)
+    }
+
+    #[inline]
+    fn unpack(packed: u64) -> (u64, u32) {
+        (packed >> Self::COUNT_BITS, (packed & Self::COUNT_MASK) as u32)
+    }
+
+    /// Returns `(distinct_frames_dropped, already_dropped_in_this_frame)`.
+    fn snapshot(&self, frame: u64) -> (u32, bool) {
+        let frame = frame.min(Self::MAX_FRAME);
+        let (last, count) = Self::unpack(self.state.load(Ordering::Acquire));
+        (count, last != Self::UNSET_FRAME && frame <= last)
+    }
+
+    /// Records a budgeted drop in `frame`, advancing `count` at most once per
+    /// distinct title frame.
+    fn record(&self, frame: u64) -> u32 {
+        let frame = frame.min(Self::MAX_FRAME);
+        let mut cur = self.state.load(Ordering::Acquire);
+        loop {
+            let (last, count) = Self::unpack(cur);
+            if last != Self::UNSET_FRAME && frame <= last {
+                return count;
+            }
+            let next_count = (count as u16).saturating_add(1);
+            let next = Self::pack(frame, next_count);
+            match self.state.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return u32::from(next_count),
+                Err(observed) => cur = observed,
+            }
+        }
+    }
+}
+
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
     shaders: Vec<Arc<Shader>>,
@@ -71,7 +132,7 @@ pub(crate) struct Pending {
     dropped_once: AtomicBool,
     /// Latest miss in the explicitly enabled budget path, not a reason to
     /// skip compute, skin bakes, cull work, or a later frame.
-    budget_missed_frame: AtomicU64,
+    budget_drops: FrameDropTracker,
     /// Published after `made`, paired with the registered waiter count.
     done: AtomicBool,
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
@@ -110,7 +171,7 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
-            budget_missed_frame: AtomicU64::new(u64::MAX),
+            budget_drops: FrameDropTracker::new(),
             done: AtomicBool::new(false),
             base: None,
         }
@@ -133,7 +194,7 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
-            budget_missed_frame: AtomicU64::new(u64::MAX),
+            budget_drops: FrameDropTracker::new(),
             done: AtomicBool::new(false),
             base: Some(base.clone()),
         }
@@ -1012,15 +1073,17 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         if p.made.get().is_some() { return p.made.get()?.as_ref(); }
         let cull = p.shaders.iter().any(|s| s.cull) && crate::cullfirst::on();
         let budget = pipeline_wait_budget();
+        let (drops, _) = p.budget_drops.snapshot(frame);
+        let spent = if drops == 0 { p.dropped_once.load(Ordering::Acquire) } else { drops >= pipeline_wait_drops() };
         if !(p.lasting() || cull) && budget.is_some()
-            && budget_missed_this_frame(&p.budget_missed_frame, frame)
+            && p.budget_drops.snapshot(frame).1
         {
             return p.made.get()?.as_ref();
         }
         match budgeted_wait(
             p.lasting() || cull,
             p.base.is_some(),
-            p.dropped_once.load(Ordering::Acquire),
+            spent,
             budget,
             quad_variant_waits(),
         ) {
@@ -1033,10 +1096,8 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             BudgetedWait::Wait(budget) => {
                 wait_budgeted(p, frame, budget);
                 if p.made.get().is_none() {
-                    // This pipeline has now lost a draw to the budget once;
-                    // the next ask waits in full (below), so an unknown
-                    // one-time draw can only be lost once, never forever.
-                    record_budget_miss(&p.budget_missed_frame, frame);
+                    // Count distinct budget misses, with a bounded opt-in retry limit.
+                    p.budget_drops.record(frame);
                     p.dropped_once.store(true, Ordering::Release);
                 }
             }
@@ -1044,7 +1105,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                 // A peer may have published a budget miss after our initial
                 // same-frame check. Do not turn it into a full wait.
                 if !(p.lasting() || cull) && budget.is_some()
-                    && budget_missed_this_frame(&p.budget_missed_frame, frame)
+                    && p.budget_drops.snapshot(frame).1
                 {
                     return p.made.get()?.as_ref();
                 }
@@ -1128,19 +1189,29 @@ fn quad_variant_waits() -> bool {
     })
 }
 
-// #1642/#1643: an opt-in budget miss must not turn a repeat in the same
-// frame into an unlimited wait. A later frame still uses the original
-// one-miss protection, unless the existing repeat opt-in is enabled.
-fn budget_missed_this_frame(missed: &AtomicU64, frame: u64) -> bool {
-    let previous = missed.load(Ordering::Acquire);
-    previous != u64::MAX && frame <= previous
+fn parse_wait_drops(raw: Option<&str>) -> u32 {
+    raw.and_then(|s| s.trim().parse::<u32>().ok())
+        .filter(|&n| n >= 1)
+        .map(|n| n.min(u32::from(u16::MAX)))
+        .unwrap_or(1)
 }
 
-fn record_budget_miss(missed: &AtomicU64, frame: u64) {
-    let frame = frame.min(u64::MAX - 1);
-    let _ = missed.fetch_update(Ordering::AcqRel, Ordering::Acquire, |previous| {
-        if previous == u64::MAX || frame > previous { Some(frame) } else { None }
-    });
+/// Opt-in retry cap (`LARP_PIPELINE_WAIT_DROPS=<N>`) for budgeted waits
+/// (`LARP_PIPELINE_WAIT_MS`) on non-lasting graphics pipelines before falling
+/// back to the unbounded default wait path. Defaults to `1` (identical to the
+/// original single-drop guard).
+fn pipeline_wait_drops() -> u32 {
+    static DROPS: OnceLock<u32> = OnceLock::new();
+    *DROPS.get_or_init(|| {
+        let drops = parse_wait_drops(std::env::var("LARP_PIPELINE_WAIT_DROPS").ok().as_deref());
+        if drops > 1 {
+            tracing::info!(
+                max_drops = drops,
+                "pipelines: non-lasting graphics pipelines allow up to {drops} budgeted wait drops (LARP_PIPELINE_WAIT_DROPS)"
+            );
+        }
+        drops
+    })
 }
 
 fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
@@ -3608,13 +3679,16 @@ mod tests {
 
     #[test]
     fn same_frame_budget_misses_do_not_regress() {
-        let missed = AtomicU64::new(u64::MAX);
-        assert!(!budget_missed_this_frame(&missed, 7));
-        record_budget_miss(&missed, 7);
-        assert!(budget_missed_this_frame(&missed, 7));
-        record_budget_miss(&missed, 6);
-        assert!(budget_missed_this_frame(&missed, 7));
-        assert!(!budget_missed_this_frame(&missed, 8));
+        let missed = FrameDropTracker::new();
+        assert_eq!(missed.snapshot(7), (0, false));
+        assert_eq!(missed.record(7), 1);
+        assert_eq!(missed.snapshot(7), (1, true));
+        assert_eq!(missed.record(6), 1);
+        assert_eq!(missed.snapshot(8), (1, false));
+        assert_eq!(missed.record(8), 2);
+        assert_eq!(missed.record(8), 2);
+        assert_eq!(parse_wait_drops(None), 1);
+        assert_eq!(parse_wait_drops(Some("4")), 4);
     }
 
     #[test]

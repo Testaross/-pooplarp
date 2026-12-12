@@ -194,3 +194,5 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
 `LARP_GPU_DETILE=1` enables the D3D12 compute detiler for supported streamed 2D block-compressed mips. Off by default; the original CPU path remains the fallback. This does not require CUDA or change pipeline blob identity.
 
 `LARP_BUFOBJ_DIRTY=1` (experimental, off by default) enables bounded CPU mirrors for GPU-read-only dynamic buffer objects and uploads only changed byte spans. Full copies remain the fallback; the mirror budget is 64 MiB. Runtime-only, no shader cache identity change.
+
+`LARP_PIPELINE_WAIT_DROPS=<N>` (default 1) limits distinct title-frame budget misses for non-lasting, non-cull graphics pipelines when `LARP_PIPELINE_WAIT_MS` is enabled. Repeated calls in a frame count once. Values greater than one are experimental and can temporarily omit draws; compute and lasting pipelines retain full waits. Runtime-only.
