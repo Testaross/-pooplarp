@@ -4028,10 +4028,14 @@ impl State {
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(&p.pso) };
             self.host_pipeline = p.pso.as_raw() as usize;
-            list.used_pipeline(&p.name);
             // The title may release the pipeline before it submits the list.
-            list.keep(&p.pso);
-            list.keep(&p.root);
+            // (local, 2026-12-06) Its name and its root signature at the list's first
+            // hold of it alone: both were noted then, and the holds and the names are
+            // let go together at the list's reset. One lock a change of pipeline, not three.
+            if list.keep_first(&p.pso) {
+                list.used_pipeline(&p.name);
+                list.keep(&p.root);
+            }
         }
         for stage in &p.stages {
             let t = stage.translated();
