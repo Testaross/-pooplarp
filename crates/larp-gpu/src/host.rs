@@ -8896,7 +8896,8 @@ impl Host {
         } else {
             None
         };
-        let total = pieces.len() + up.len() + heap.as_ref().map_or(0, |(q, _)| q.len());
+        let up_copies: usize = up.iter().map(|send| send.spans.copy_count()).sum();
+        let total = pieces.len() + up_copies + heap.as_ref().map_or(0, |(q, _)| q.len());
         if total > 0 {
             if !pieces.is_empty() {
                 crate::sparse::send(self);
@@ -8914,14 +8915,8 @@ impl Host {
                 });
             }
             for send in &up {
-                copies.push(CopyRef {
-                    class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
-                    to: &send.copy.buffer,
-                    from: &send.upload,
-                    offset: send.offset,
-                    at: 0,
-                    len: send.len,
-                });
+                let class = if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken };
+                send.spans.for_each(|at, offset, len| copies.push(CopyRef { class, to: &send.copy.buffer, from: &send.upload, offset, at, len }));
             }
             let mut heap_refs: Vec<CopyRef<'_>> = Vec::new();
             if let Some((ref queued, ref buffer)) = heap {
@@ -8988,7 +8983,7 @@ impl Host {
                 Vec::with_capacity(up.len());
             for send in up {
                 if send.own_buffer() {
-                    retired_bytes = retired_bytes.saturating_add(send.len as usize);
+                    retired_bytes = retired_bytes.saturating_add(send.own_buffer_bytes() as usize);
                     retired_up.push(send.upload);
                 }
                 retired_shadows.push(send.copy);
@@ -9023,17 +9018,11 @@ impl Host {
         }
         let (owned, up): (Vec<_>, Vec<_>) = owned.into_iter().partition(|send| send.copy.readback().is_some());
         if !up.is_empty() {
-            let copies: Vec<CopyUp> = up
-                .iter()
-                .map(|send| CopyUp {
-                    class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
-                    to: send.copy.buffer.clone(),
-                    from: send.upload.clone(),
-                    offset: send.offset,
-                    at: 0,
-                    len: send.len,
-                })
-                .collect();
+            let mut copies: Vec<CopyUp> = Vec::with_capacity(up.iter().map(|s| s.spans.copy_count()).sum());
+            for send in &up {
+                let class = if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken };
+                send.spans.for_each(|at, offset, len| copies.push(CopyUp { class, to: send.copy.buffer.clone(), from: send.upload.clone(), offset, at, len }));
+            }
             self.copy_send(number, &copies);
             // Until this submission has finished (it is counted started),
             // whose queue runs behind the copies: the copies they go into,
@@ -9077,7 +9066,7 @@ impl Host {
                 }]);
                 // In the order they were made: a later one holds later bytes.
                 for send in &owned {
-                    list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
+                    send.spans.for_each(|at, offset, len| list.CopyBufferRegion(&send.copy.buffer, at, &send.upload, offset, len));
                 }
                 if !ahead {
                     // Coalesced into the submission's `ExecuteCommandLists` batch:
@@ -9121,7 +9110,7 @@ impl Host {
         let mut retired_bytes: usize = 0;
         for send in owned {
             if send.own_buffer() {
-                retired_bytes = retired_bytes.saturating_add(send.len as usize);
+                retired_bytes = retired_bytes.saturating_add(send.own_buffer_bytes() as usize);
                 retired_up.push(send.upload);
             }
             held.push(send.copy);
@@ -12488,8 +12477,9 @@ impl Host {
                     continue;
                 }
                 crate::bufobj::lock_event(object);
-                if matches!(crate::shadow::object_written(object), crate::bufobj::Closed::Sent) {
-                    crate::bufobj::sent_at_submission(object.len as u64);
+                let (closed, queued_bytes) = crate::shadow::object_written_queued(object);
+                if matches!(closed, crate::bufobj::Closed::Sent) && queued_bytes > 0 {
+                    crate::bufobj::sent_at_submission(queued_bytes);
                 }
             }
             #[cfg(feature = "diagnostics")]

@@ -418,7 +418,7 @@ impl Feed {
     /// made, and nothing was taken or queued.
     fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
         let len = (to - from) as u64;
-        let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
+        let Piece { buffer, offset, data, arena, .. } = self.staging.cut_from(len, made)?;
         // With the check: taken into the model, and from there into the
         // upload memory (write-combined: not read back).
         #[cfg(feature = "diagnostics")]
@@ -443,7 +443,7 @@ impl Feed {
     /// in parallel after releasing `FEED`.
     fn queue_deferred(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<*mut u8, Want> {
         let len = (to - from) as u64;
-        let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
+        let Piece { buffer, offset, data, arena, .. } = self.staging.cut_from(len, made)?;
         self.queued.push(Queued { seq: next_seq(), buffer, offset, arena, at: (from - start) as u64, len, inplace: false });
         QUEUED.store(true, Ordering::Release);
         Ok(data)
@@ -547,7 +547,7 @@ fn written_sharded(start: usize, stop: usize, address: usize, end: usize, event:
             let Some((a, b)) = range else { return };
             at = a;
             match shard.staging.cut_from((b - a) as u64, &mut made) {
-                Ok(Piece { buffer, offset, data, arena }) => {
+                Ok(Piece { buffer, offset, data, arena, .. }) => {
                     let slot = SHARD_EPOCH.load(Ordering::Relaxed) & 1;
                     let guard = InFlightGuard::enter_counter(&SHARD_WRITING[index].0[slot]);
                     let seq = next_seq();
