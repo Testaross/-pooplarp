@@ -188,3 +188,7 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
 | `LARP_HEAP_SHARDS` | `0`, `1` | `0` (off) | Experimental eight-way fed-graphics-heap sharding adapted from #3859, retaining P8's epoch guards, staging lifetimes and GPU scatter. Uses independent upload arenas and ordered enqueue IDs; the legacy feed is used for diagnostics heap checks and `LARP_INPLACE=1`. May increase RAM due to independent arenas; test against the default path. |
 
 `LARP_TEXHEAP_FIT=1` opts into best-fit D3D12MA texture placement (LarpCeption/Lowtide); unset preserves P8's balanced placement and growth checks.
+
+### GPU mip detiling (experimental)
+
+`LARP_GPU_DETILE=1` enables the D3D12 compute detiler for supported streamed 2D block-compressed mips. Off by default; the original CPU path remains the fallback. This does not require CUDA or change pipeline blob identity.

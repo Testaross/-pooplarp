@@ -9790,12 +9790,22 @@ impl Host {
         let mut seen_idx: FastMap<usize, usize> = FastMap::default();
         let mut shows = Vec::new();
         let mut buffers = Vec::new();
+        let mut gpu_holds = Vec::new();
         // SAFETY: the list's last submission finished; live textures and
         // upload buffers (retired below, held until then), footprints and
         // subresources inside them.
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
                 let mut barriers = Vec::new();
+                let gpu_uploads: Vec<_> = ops.iter().filter_map(|op| match op {
+                    Op::GpuUpload { prepared, .. } => Some(prepared),
+                    _ => None,
+                }).collect();
+                if !gpu_uploads.is_empty() {
+                    // SAFETY: preparation reserved disjoint slices; buffers and gpu_holds retain them below.
+                    crate::detile_gpu::record_dispatches(&list, &gpu_uploads,
+                        crate::detile_gpu::pass().expect("prepared detile pipeline"));
+                }
                 for op in &ops {
                     match op {
                         Op::Upload { into, buffer, copies } => {
@@ -9818,6 +9828,26 @@ impl Host {
                                 };
                                 list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
                             }
+                        }
+                        Op::GpuUpload { into, subresource, prepared } => {
+                            buffers.push(prepared.raw.clone());
+                            gpu_holds.push((prepared.output.clone(), prepared.scratch_hold()));
+                            let Some(i) = find(&mut seen, &mut seen_idx, into) else { continue };
+                            move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
+                            if !barriers.is_empty() {
+                                list.ResourceBarrier(&std::mem::take(&mut barriers));
+                            }
+                            let to = D3D12_TEXTURE_COPY_LOCATION {
+                                pResource: std::mem::transmute_copy(&seen[i].texture),
+                                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: *subresource },
+                            };
+                            let from = D3D12_TEXTURE_COPY_LOCATION {
+                                pResource: std::mem::transmute_copy(&prepared.output),
+                                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: prepared.footprint },
+                            };
+                            list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
                         }
                         Op::Copy { from, into, subresources } => {
                             let (Some(f), Some(i)) = (
@@ -9850,6 +9880,10 @@ impl Host {
                             shows.push((*handle, hosted.clone()));
                         }
                     }
+                }
+                if !gpu_uploads.is_empty() {
+                    // SAFETY: every scratch read is recorded; the batch remains alive through submission.
+                    crate::detile_gpu::finish_copies(&list, &gpu_uploads);
                 }
                 for i in 0..seen.len() {
                     let rest = seen[i].hosted.rest();
@@ -9902,6 +9936,16 @@ impl Host {
         for buffer in buffers {
             retire(buffer);
         }
+        // All scratch leases remain alive until the registering graphics flight retires.
+        // Count distinct allocations for the reaper, not each suballocation.
+        let mut charged = FastSet::default();
+        let mut bytes = 0usize;
+        for (buffer, _) in &gpu_holds {
+            if charged.insert(buffer.as_raw() as usize) {
+                bytes = bytes.saturating_add(usize::try_from(unsafe { buffer.GetDesc() }.Width).unwrap_or(usize::MAX));
+            }
+        }
+        if !gpu_holds.is_empty() { retire_release(bytes, gpu_holds); }
         drop(seen);
         drop(ops);
         for (handle, _) in shows {
