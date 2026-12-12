@@ -99,7 +99,7 @@ pub(crate) struct Shadow {
     /// count of small copies asked for per frame, [`SMALL`]).
     seen: AtomicU64,
     /// The last frame [`draw::State::heap_buffers`] refreshed this unwatched
-    /// copy (`u64::MAX`: never). Replaces a global `Mutex<FastMap>` lookup per
+    /// copy (`frame + 1`, zero: never). Replaces a global `Mutex<FastMap>` lookup per
     /// span during the once-per-frame heap views pass.
     whole_refresh_frame: AtomicU64,
     /// A window of title memory outside buffers, not a title buffer's copy.
@@ -1765,6 +1765,16 @@ unsafe impl Send for Shadow {}
 // SAFETY: as above.
 unsafe impl Sync for Shadow {}
 
+/// Advances a monotonic frame gate where `0` means never run and `frame + 1`
+/// stamps `frame`, admitting only strictly newer frames even under
+/// out-of-order concurrent arrivals (e.g. `11, 10, 11`).
+/// `saturating_add(1)` gives both `u64::MAX - 1` and `u64::MAX` the stamp
+/// `u64::MAX`, which is admitted once.
+fn advance_whole_stamp(whole_at: &AtomicU64, frame: u64) -> bool {
+    let stamp = frame.saturating_add(1);
+    whole_at.fetch_max(stamp, Ordering::Relaxed) < stamp
+}
+
 impl Shadow {
     /// The host GPU address of a title address inside the buffer.
     pub(crate) fn gpu(&self, address: u64) -> u64 {
@@ -1805,12 +1815,7 @@ impl Shadow {
     /// the heap views pass (at most once per frame). Returns `true` if the
     /// refresh should proceed, `false` if already refreshed in `frame`.
     pub(crate) fn try_mark_whole_frame(&self, frame: u64) -> bool {
-        let last = self.whole_refresh_frame.load(Ordering::Relaxed);
-        if last != u64::MAX && frame < last.saturating_add(1) {
-            return false;
-        }
-        self.whole_refresh_frame.store(frame, Ordering::Relaxed);
-        true
+        advance_whole_stamp(&self.whole_refresh_frame, frame)
     }
 
     /// The buffer object backing an uploaded copy, if any.
@@ -2001,7 +2006,7 @@ impl Shadow {
             },
             card: None,
             seen: AtomicU64::new(u64::MAX),
-            whole_refresh_frame: AtomicU64::new(u64::MAX),
+            whole_refresh_frame: AtomicU64::new(0),
             window: false,
             mapped: false,
             owned: false,
@@ -5130,7 +5135,27 @@ mod tests {
             assert_eq!(changed_runs(&a, &b), changed_runs_scalar(&a, &b));
         }
     }
-}
+
+    #[test]
+    fn whole_due_admits_frame_zero_and_rejects_stale_or_duplicate_frames() {
+        let whole_at = AtomicU64::new(0);
+        let frames = [0u64, 0, 11, 10, 11, 12];
+        let admitted: Vec<bool> = frames.iter().map(|&f| advance_whole_stamp(&whole_at, f)).collect();
+        assert_eq!(admitted, vec![true, false, true, false, false, true]);
+        assert_eq!(whole_at.load(Ordering::Relaxed), 13);
+
+        assert!(advance_whole_stamp(&whole_at, u64::MAX - 2));
+        assert_eq!(whole_at.load(Ordering::Relaxed), u64::MAX - 1);
+        assert!(advance_whole_stamp(&whole_at, u64::MAX - 1));
+        assert_eq!(whole_at.load(Ordering::Relaxed), u64::MAX);
+        assert!(!advance_whole_stamp(&whole_at, u64::MAX));
+        assert!(!advance_whole_stamp(&whole_at, 0));
+
+        let whole_at = AtomicU64::new(0);
+        assert!(advance_whole_stamp(&whole_at, u64::MAX));
+        assert!(!advance_whole_stamp(&whole_at, u64::MAX - 1));
+        assert!(!advance_whole_stamp(&whole_at, u64::MAX));
+    }}
 
 #[cfg(test)]
 mod window_reach_tests {

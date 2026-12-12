@@ -1925,8 +1925,8 @@ struct Picks {
     /// `spans_vec` maintained incrementally in O(1) via `Span::vec_idx`.
     spans: crate::host::FastMap<usize, Span>,
     spans_vec: Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
-    spans_cache: std::sync::Arc<Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>>,
-    spans_dirty: bool,
+    // Drop the cache's ownership immediately on a changed outer span; readers retain their Arc.
+    spans_cache: Option<std::sync::Arc<[(std::sync::Arc<crate::shadow::Shadow>, u64, u64)]>>,
     /// Sharded copy-on-write tracking for `owned` copies so `held_snapshot()`
     /// rebuilds only modified buckets (~1/64 of spans) on add/remove and does
     /// 1 `Arc::clone` when membership is unchanged.
@@ -1955,8 +1955,7 @@ impl Default for Picks {
             by_watch: Default::default(),
             spans: Default::default(),
             spans_vec: Vec::new(),
-            spans_cache: Default::default(),
-            spans_dirty: false,
+            spans_cache: None,
             #[cfg(not(feature = "diagnostics"))]
             owned_buckets: std::array::from_fn(|_| Default::default()),
             #[cfg(not(feature = "diagnostics"))]
@@ -2043,6 +2042,7 @@ impl Picks {
             *span.to.entry(to).or_default() += 1;
             let entry = &mut self.spans_vec[span.vec_idx];
             if from < entry.1 {
+                self.spans_cache = None;
                 entry.1 = from;
                 #[cfg(not(feature = "diagnostics"))]
                 if !shadow.only_held() {
@@ -2050,6 +2050,7 @@ impl Picks {
                 }
             }
             if to > entry.2 {
+                self.spans_cache = None;
                 entry.2 = to;
                 #[cfg(not(feature = "diagnostics"))]
                 if !shadow.only_held() {
@@ -2057,6 +2058,7 @@ impl Picks {
                 }
             }
         } else {
+            self.spans_cache = None;
             let vec_idx = self.spans_vec.len();
             self.spans_vec.push((shadow.clone(), from, to));
             let mut span = Span {
@@ -2078,7 +2080,6 @@ impl Picks {
             }
         }
         self.views += 1;
-        self.spans_dirty = true;
     }
 
     fn remove_span_ref(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, from: u64, to: u64) {
@@ -2094,6 +2095,7 @@ impl Picks {
                 }
             }
             if span.from.is_empty() {
+                self.spans_cache = None;
                 removed_idx = Some(span.vec_idx);
                 self.spans.remove(&key);
                 #[cfg(not(feature = "diagnostics"))]
@@ -2109,6 +2111,7 @@ impl Picks {
                 let new_to = *span.to.keys().next_back().unwrap();
                 let entry = &mut self.spans_vec[span.vec_idx];
                 if entry.1 != new_from || entry.2 != new_to {
+                    self.spans_cache = None;
                     entry.1 = new_from;
                     entry.2 = new_to;
                     #[cfg(not(feature = "diagnostics"))]
@@ -2118,7 +2121,6 @@ impl Picks {
                 }
             }
             self.views -= 1;
-            self.spans_dirty = true;
         }
         if let Some(idx) = removed_idx {
             self.spans_vec.swap_remove(idx);
@@ -2206,13 +2208,13 @@ impl Picks {
                         let new_to = *span.to.keys().next_back().unwrap();
                         let entry = &mut self.spans_vec[span.vec_idx];
                         if entry.1 != new_from || entry.2 != new_to {
+                            self.spans_cache = None;
                             entry.1 = new_from;
                             entry.2 = new_to;
                             if !sa.only_held() {
                                 self.non_owned_dirty = true;
                             }
                         }
-                        self.spans_dirty = true;
                     }
                 }
                 (old_c, new_c) => {
@@ -2285,6 +2287,15 @@ impl Picks {
         self.non_owned_dirty = false;
         self.held_snap = Some(Arc::clone(&snap));
         snap
+    }
+
+    fn span_snapshot(&mut self) -> std::sync::Arc<[(std::sync::Arc<crate::shadow::Shadow>, u64, u64)]> {
+        if let Some(snapshot) = &self.spans_cache {
+            return snapshot.clone();
+        }
+        let snapshot: std::sync::Arc<[_]> = std::sync::Arc::from(self.spans_vec.as_slice());
+        self.spans_cache = Some(snapshot.clone());
+        snapshot
     }
 
     fn take(&mut self, slot: u32) -> Option<Picked> {
@@ -4882,16 +4893,8 @@ impl State {
             }
             (len, bytes)
         } else {
-            if picks.spans_dirty {
-                let rebuilt: Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> = picks
-                    .spans
-                    .values()
-                    .filter_map(|span| Some((span.shadow.clone(), *span.from.keys().next()?, *span.to.keys().next_back()?)))
-                    .collect();
-                picks.spans_cache = std::sync::Arc::new(rebuilt);
-                picks.spans_dirty = false;
-            }
-            let spans = std::sync::Arc::clone(&picks.spans_cache);
+            // The incremental span vector is already the exact outer-range snapshot.
+            let spans = picks.span_snapshot();
             drop(kept);
             let bytes: u64 = if tracing::enabled!(tracing::Level::DEBUG) {
                 spans.iter().map(|s| s.2 - s.1).sum()
@@ -4905,22 +4908,9 @@ impl State {
             // the garbage ended runs (the card stopped answering 14-90 frames
             // into the opening cutscene; with every frame it ran on). The pass
             // costs some 30 ms a frame this way.
-            static WHOLE: std::sync::Mutex<Option<crate::host::FastMap<usize, u64>>> = std::sync::Mutex::new(None);
-            let mut whole = WHOLE.lock().unwrap_or_else(|e| e.into_inner());
-            let whole = whole.get_or_insert_with(Default::default);
             for (shadow, from, to) in spans.iter() {
-                if shadow.unwatched() {
-                    // By the copy's number: a copy made where one let go was
-                    // (`shadow::let_go_idle`) has never been refreshed.
-                    let key = shadow.id() as usize;
-                    // At most one whole refresh of it a frame.
-                    const EVERY: u64 = 1;
-                    match whole.get(&key) {
-                        Some(&last) if frame < last + EVERY => continue,
-                        _ => {
-                            whole.insert(key, frame);
-                        }
-                    }
+                if shadow.unwatched() && !shadow.try_mark_whole_frame(frame) {
+                    continue;
                 }
                 shadow.refresh(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
             }
