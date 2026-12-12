@@ -48,7 +48,8 @@ const RECORD: usize = 32;
 
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging and this switch itself.
-const RUNTIME_ONLY: [&str; 16] = [
+const RUNTIME_ONLY: [&str; 17] = [
+    "LARP_OPT_RECORD_PRIORITY",
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -787,5 +788,13 @@ mod tests {
         for bogus in ["2", "disabled", "verify-all", "\"0\""] {
             assert_eq!(mode(Some(bogus)), Mode::On, "{bogus:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod record_priority_manifest_tests {
+    #[test]
+    fn recording_priority_is_runtime_only() {
+        assert!(super::RUNTIME_ONLY.contains(&"LARP_OPT_RECORD_PRIORITY"));
     }
 }
