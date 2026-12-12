@@ -1585,6 +1585,31 @@ pub(crate) fn window_use() -> [u64; 7] {
     out
 }
 
+const IDLE_SHADOW_BATCH_BYTES: usize = 16 * 1024 * 1024;
+
+/// Groups retired items into `<= IDLE_SHADOW_BATCH_BYTES` chunks so `retire_release`
+/// locks are amortized while oversized evictions stay bounded in `bury`.
+fn batch_shadow_chunks<T>(
+    items: Vec<T>,
+    len_of: impl Fn(&T) -> u64,
+    mut emit: impl FnMut(usize, Vec<T>),
+) {
+    let mut batch: Vec<T> = Vec::new();
+    let mut batch_bytes: usize = 0;
+    for item in items {
+        let len = usize::try_from(len_of(&item)).unwrap_or(usize::MAX);
+        if !batch.is_empty() && batch_bytes.saturating_add(len) > IDLE_SHADOW_BATCH_BYTES {
+            emit(batch_bytes, std::mem::take(&mut batch));
+            batch_bytes = 0;
+        }
+        batch_bytes = batch_bytes.saturating_add(len);
+        batch.push(item);
+    }
+    if !batch.is_empty() {
+        emit(batch_bytes, batch);
+    }
+}
+
 /// Lets go of the copies of windows outside buffers that nothing names any
 /// more. They were never freed, and the world's streaming keeps asking for
 /// new ones: 648 windows (2.8 GB) when the cutscene began, 974 (4.3 GB)
@@ -1601,6 +1626,15 @@ pub(crate) fn window_use() -> [u64; 7] {
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
+    // Nothing to let go: no memory queries.
+    if LOOSE.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+        return;
+    }
+    let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+    // With the card's memory at its target, a window whose copy is in
+    // it goes after the shortest wait, whatever the PC's memory says.
+    let vram_tight = crate::cardmem::figures().is_some_and(|f| f.used + f.reserve() >= f.target());
+    let vram_idle_ms = if vram_tight { idle_ms.min(2_000) } else { idle_ms };
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
@@ -1608,11 +1642,6 @@ pub(crate) fn let_go_idle() {
         if map.is_empty() {
             return;
         }
-        let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
-        // With the card's memory at its target, a window whose copy is in
-        // it goes after the shortest wait, whatever the PC's memory says.
-        let vram_tight = crate::cardmem::figures().is_some_and(|f| f.used + f.reserve() >= f.target());
-        let vram_idle_ms = if vram_tight { idle_ms.min(2_000) } else { idle_ms };
         let idle: Vec<(u64, u64)> = map
             .iter()
             .filter(|(_, s)| {
@@ -1626,21 +1655,25 @@ pub(crate) fn let_go_idle() {
             })
             .map(|(key, _)| *key)
             .collect();
-        idle.into_iter().filter_map(|key| map.remove(&key)).collect()
+        let gone: Vec<Arc<Shadow>> = idle.into_iter().filter_map(|key| map.remove(&key)).collect();
+        gone
     };
-    if !gone.is_empty() {
-        let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
-        crate::host::trail(|| {
-            format!("sweep: {went} host copies of windows of title memory let go ({} KiB), held by no list and no slot", bytes >> 10)
-        });
+    if gone.is_empty() {
+        return;
     }
-    for shadow in gone {
+    let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
+    crate::host::trail(|| {
+        format!("sweep: {went} host copies of windows of title memory let go ({} KiB), held by no list and no slot", bytes >> 10)
+    });
+    for shadow in &gone {
         LET_GO[0].fetch_add(1, Ordering::Relaxed);
         LET_GO[1].fetch_add(shadow.len, Ordering::Relaxed);
-        // Hand off release-only Shadow drop to bounded larp-reaper once
-        // in-flight submissions complete (never blocks the submit thread).
-        crate::host::retire_release(shadow.len as usize, shadow);
     }
+    // Hand off release-only Shadow drops in <=16 MiB batches to bounded
+    // larp-reaper once in-flight submissions complete.
+    batch_shadow_chunks(gone, |s| s.len, |batch_bytes, batch| {
+        crate::host::retire_release(batch_bytes, batch);
+    });
 }
 
 /// Of windows outside buffers, each given as its copy (the `Arc`'s
@@ -5280,5 +5313,44 @@ mod grid_start_tests {
     #[test]
     fn no_element_no_grid() {
         assert_eq!(grid_start(100, 0, LEAD), None);
+    }
+}
+
+#[cfg(test)]
+mod let_go_idle_tests {
+    use super::*;
+
+    #[test]
+    fn batch_shadow_chunks_caps_batches_at_16mib_and_preserves_all_items() {
+        let mut empty_out: Vec<(usize, Vec<u64>)> = Vec::new();
+        batch_shadow_chunks(Vec::<u64>::new(), |&x| x, |b, items| empty_out.push((b, items)));
+        assert!(empty_out.is_empty());
+
+        // 5 items of 6 MiB each -> chunks of [12 MiB, 12 MiB, 6 MiB].
+        const MIB: u64 = 1024 * 1024;
+        let items = vec![6 * MIB, 6 * MIB, 6 * MIB, 6 * MIB, 6 * MIB];
+        let mut batches = Vec::new();
+        batch_shadow_chunks(items, |&x| x, |b, v| batches.push((b, v)));
+        assert_eq!(
+            batches,
+            vec![
+                (12 * MIB as usize, vec![6 * MIB, 6 * MIB]),
+                (12 * MIB as usize, vec![6 * MIB, 6 * MIB]),
+                (6 * MIB as usize, vec![6 * MIB]),
+            ]
+        );
+
+        // An oversized > 16 MiB item becomes its own solo batch without splitting peers.
+        let mixed = vec![4 * MIB, 20 * MIB, 8 * MIB, 8 * MIB];
+        let mut mixed_batches = Vec::new();
+        batch_shadow_chunks(mixed, |&x| x, |b, v| mixed_batches.push((b, v)));
+        assert_eq!(
+            mixed_batches,
+            vec![
+                (4 * MIB as usize, vec![4 * MIB]),
+                (20 * MIB as usize, vec![20 * MIB]),
+                (16 * MIB as usize, vec![8 * MIB, 8 * MIB]),
+            ]
+        );
     }
 }
