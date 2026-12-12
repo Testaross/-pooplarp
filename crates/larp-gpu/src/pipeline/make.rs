@@ -776,13 +776,31 @@ fn pipeline_wait_budget() -> Option<Duration> {
 /// loaded world/mission gets synchronous first-frame waits again.
 static GAMEPLAY_FRAMES: AtomicU64 = AtomicU64::new(0);
 static NON_GAMEPLAY_WINDOWS: AtomicU64 = AtomicU64::new(0);
+// Reuse the existing once-per-second frame meter, with hysteresis.
+static SPECULATION_SLOW: AtomicBool = AtomicBool::new(false);
+static GAMEPLAY_SAMPLE: Mutex<Option<Instant>> = Mutex::new(None);
+
+fn speculation_slow(previous: bool, average_ms: f64) -> bool {
+    if previous { average_ms > 38.0 } else { average_ms > 42.0 }
+}
 
 pub(crate) fn note_gameplay_frames(frames: u64) {
     NON_GAMEPLAY_WINDOWS.store(0, Ordering::Relaxed);
     GAMEPLAY_FRAMES.fetch_add(frames, Ordering::Relaxed);
+    let now = Instant::now();
+    let mut sample = GAMEPLAY_SAMPLE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(before) = sample.replace(now) {
+        if frames != 0 {
+            let ms = now.saturating_duration_since(before).as_secs_f64() * 1000.0 / frames as f64;
+            let previous = SPECULATION_SLOW.load(Ordering::Relaxed);
+            SPECULATION_SLOW.store(speculation_slow(previous, ms), Ordering::Relaxed);
+        }
+    }
 }
 
 pub(crate) fn note_non_gameplay_window() {
+    *GAMEPLAY_SAMPLE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    SPECULATION_SLOW.store(false, Ordering::Relaxed);
     if NON_GAMEPLAY_WINDOWS.fetch_add(1, Ordering::Relaxed) + 1 >= 3 {
         GAMEPLAY_FRAMES.store(0, Ordering::Relaxed);
     }
@@ -958,6 +976,41 @@ fn blocked_ms() -> f64 {
     BLOCKED_US.load(Ordering::Relaxed) as f64 / 1e3
 }
 
+/// Who makes a pipeline a title thread waits for ([`wait_for`], [`wait`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum WaitOwner {
+    /// The waiting title thread claims it and has the driver compile it inline.
+    TitleThread,
+    /// The queue already holds it at the front (REQUESTED); a worker compiles
+    /// it and the title thread waits for the result.
+    Worker,
+}
+
+/// Whether the title thread waiting for `p` makes it itself.
+///
+/// Not when the loss is a draw's alone. A non-lasting graphics key's first use
+/// is a compile of seconds (measured on the v1.1.11 tree: `host_us` 1.1-5.9 s,
+/// a 6,484 ms wait, a 13,290 ms frame), and [`ready`] already put the pipeline
+/// at the front of the queue for a worker, so the frame waits only for the
+/// remainder instead of starting the compile itself. A lasting pipeline (a
+/// dispatch's results, the bake's skin; [`Pending::lasting`]) is still made
+/// here: the maintainer's cold runs stayed visibly wrong for minutes after
+/// such a drop, which is why [`waits_for_all`] exists.
+fn wait_owner(p: &Pending) -> WaitOwner {
+    if p.lasting() { WaitOwner::TitleThread } else { WaitOwner::Worker }
+}
+
+/// Claims `p` for this thread if [`wait_owner`] says this thread makes it;
+/// whether it did. A pipeline left to a worker is not claimed: the worker takes
+/// it from the queue ([`Queue::pop`]), and claiming it here would make the
+/// title thread compile it after all, which is the cost this avoids.
+fn claim_for_wait(p: &Pending) -> bool {
+    match wait_owner(p) {
+        WaitOwner::TitleThread => claim(p),
+        WaitOwner::Worker => false,
+    }
+}
+
 /// Waits for `p` until it is made: on this thread if no worker has taken
 /// it, else until the worker is done. The watchdog is fed meanwhile
 /// ([`feeder`]).
@@ -993,7 +1046,10 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         }
     }
     let started = Instant::now();
-    let here = claim(p);
+    // What this thread makes itself, and what it leaves to a worker: a
+    // non-lasting graphics key is claimed by no one here, so the worker the
+    // queue already holds it for does the compile ([`wait_owner`]).
+    let here = claim_for_wait(p);
     if here {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineMake, frame);
         make_here(p);
@@ -1219,8 +1275,14 @@ const LASTING_BANK: Duration = Duration::from_secs(8);
 fn bump(p: &Arc<Pending>) {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     if p.queue_state.load(Ordering::Relaxed) == REQUESTED {
-        // The entry further back is passed over once a worker has taken it.
-        queue.requested.push_front(p.clone());
+        // Promote the existing entry rather than adding duplicate Arcs.
+        if !queue.requested.front().is_some_and(|entry| Arc::ptr_eq(entry, p)) {
+            if let Some(i) = queue.requested.iter().position(|entry| Arc::ptr_eq(entry, p)) {
+                if let Some(entry) = queue.requested.remove(i) {
+                    queue.requested.push_front(entry);
+                }
+            }
+        }
     }
 }
 
@@ -1919,8 +1981,10 @@ fn wait(p: &Pending, frame: u64) {
     static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
     run_with_frame_budget(&SPENT, WAIT_BUDGET, frame, |left| {
         // (A graphics pipeline takes a driver well under the budget mostly;
-        // one made here can take longer, and the frame's budget is spent then.)
-        if !p.computes() && claim(p) {
+        // one made here can take longer, and the frame's budget is spent then.
+        // A non-lasting one is left to the worker the queue holds it for,
+        // [`wait_owner`].)
+        if !p.computes() && claim_for_wait(p) {
             make_here(p);
         } else {
             until_made(p, left);
@@ -1985,20 +2049,25 @@ impl Queue {
 
     /// The next pipeline for worker `worker` to make, marked as being made
     /// by it ([`Pending::maker`]) under the queue's lock.
+    #[cfg(test)]
     fn pop(&mut self, worker: usize) -> Option<Arc<Pending>> {
+        self.pop_eligible(worker, true)
+    }
+
+    fn pop_eligible(&mut self, worker: usize, speculative: bool) -> Option<Arc<Pending>> {
         // A requested entry can have been claimed by a title thread ([`claim`]).
         let requested = std::iter::from_fn(|| self.requested.pop_front())
             .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED);
         // A queued entry can have been asked for since, and claimed.
-        let p = requested
-            .or_else(|| {
-                std::iter::from_fn(|| self.compute_queued.pop_front())
-                    .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
-            })
-            .or_else(|| {
-                std::iter::from_fn(|| self.queued.pop_front())
-                    .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
-            })?;
+        let p = requested.or_else(|| {
+            if !speculative { return None; }
+            std::iter::from_fn(|| self.compute_queued.pop_front())
+                .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
+                .or_else(|| {
+                    std::iter::from_fn(|| self.queued.pop_front())
+                        .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
+                })
+        })?;
         p.queue_state.store(MAKING, Ordering::Relaxed);
         p.maker.store(worker_id(worker), Ordering::Release);
         Some(p)
@@ -2028,17 +2097,29 @@ fn start(p: &Arc<Pending>, priority: u8) {
             PEAK.fetch_max(waiting, Ordering::Relaxed);
             HOLD_PEAK.fetch_max(waiting, Ordering::Relaxed);
         }
-        AVAILABLE.notify_one();
+        if priority == REQUESTED { AVAILABLE.notify_all(); }
+        else { AVAILABLE.notify_one(); }
     }
 }
 
-fn next(worker: usize) -> Arc<Pending> {
+fn speculation_allowed(worker: usize, steady: usize, loading: bool, slow: bool) -> bool {
+    loading || worker < if slow { steady.saturating_sub(1).max(1) } else { steady }
+}
+
+fn next(worker: usize, steady: usize) -> Arc<Pending> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        if let Some(p) = queue.pop(worker) {
+        let loading = holding_input() || AT_PHASES.load(Ordering::Relaxed)
+            || (!PHASES_DONE.load(Ordering::Relaxed) && GAMEPLAY_FRAMES.load(Ordering::Relaxed) < 120)
+            || NON_GAMEPLAY_WINDOWS.load(Ordering::Relaxed) >= 3;
+        let speculative = speculation_allowed(worker, steady, loading, SPECULATION_SLOW.load(Ordering::Relaxed));
+        if let Some(p) = queue.pop_eligible(worker, speculative) {
             return p;
         }
-        queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
+        // Recheck phase transitions without another monitoring thread.
+        // The condvar releases QUEUE while parked.
+        queue = AVAILABLE.wait_timeout(queue, Duration::from_millis(100))
+            .unwrap_or_else(|e| e.into_inner()).0;
     }
 }
 
@@ -2056,8 +2137,9 @@ fn next(worker: usize) -> Arc<Pending> {
 /// 83,579 listed pipelines anew in 253 s.
 ///
 /// Fewer on a PC with less memory ([`default_workers_for`]), and more
-/// while the title is held at its menu ([`hold_workers_for`]): the second
-/// count, of which those past the first leave when the hold ends.
+/// while loading ([`hold_workers_for`]): by default at most eight loading
+/// workers and two gameplay speculative workers. Extra workers park when
+/// there is no demand work.
 /// `LARP_PRELOAD_THREADS` (or `LARP_PRELOAD_CPU`) sets one count for both:
 /// `low`, `medium`, `high`, `max` or a number.
 fn worker_count() -> (usize, usize) {
@@ -2077,7 +2159,7 @@ fn worker_count() -> (usize, usize) {
     };
     let (workers, while_held) = match asked {
         Some(n) => (n, n),
-        None => (default, hold_workers_for(logical, ram_gib)),
+        None => (default.min(2), hold_workers_for(logical, ram_gib).min(8)),
     };
     tracing::info!(workers, while_held, logical, ram_gib = ?ram_gib, "host pipeline workers: started");
     (workers, while_held)
@@ -2132,11 +2214,7 @@ fn hold_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
     logical.clamp(2, 24).min(memory_cap(ram_gib)).max(default_workers_for(logical, ram_gib))
 }
 
-/// Whether worker `index` leaves: one of those only the hold has
-/// ([`hold_workers_for`]), once the hold is over.
-fn leaves(index: usize, steady: usize, holding: bool) -> bool {
-    index >= steady && !holding
-}
+// Loading workers remain alive and park in next() above the gameplay limit.
 
 /// The pipeline workers' stack size, if not the default (2 MiB).
 ///
@@ -2161,7 +2239,9 @@ fn workers() -> bool {
     *RUNNING.get_or_init(|| {
         let mut running = false;
         let (steady, while_held) = worker_count();
-        for i in 0..while_held {
+        for _ in 0..while_held {
+            // Keep worker indices contiguous if a thread fails to start.
+            let i = WORKERS.load(Ordering::Relaxed) as usize;
             let mut builder = std::thread::Builder::new().name(format!("larp-pipelines-{i}"));
             if let Some(stack) = worker_stack() {
                 builder = builder.stack_size(stack);
@@ -2177,12 +2257,8 @@ fn workers() -> bool {
                     };
                     let mut raised: Option<bool> = None;
                     loop {
-                        if leaves(i, steady, holding_input()) {
-                            WORKERS.fetch_sub(1, Ordering::Relaxed);
-                            return;
-                        }
                         let asked = Instant::now();
-                        let p = next(i);
+                        let p = next(i, steady);
                         // A draw asked for it before this worker took it: a
                         // title thread may be waiting for it since it was
                         // queued, and found no maker to raise then
@@ -2798,6 +2874,60 @@ mod tests {
     }
 
     #[test]
+    fn a_non_lasting_graphics_wait_is_left_to_a_worker_and_a_lasting_one_is_made_here() {
+        // The measured collapse: a graphics key's first use, whose loss a draw
+        // survives, is a compile of seconds. The worker compiles it; the title
+        // thread waits for the worker's completion, not for its own compile.
+        assert_eq!(wait_owner(&pending("pixel", "a draw's pixel program")), WaitOwner::Worker);
+        // A lasting pipeline's loss would persist (a dispatch's results, the
+        // bake's skin), so the title thread still makes it rather than risk the
+        // drop the maintainer's cold runs showed.
+        assert_eq!(wait_owner(&pending("compute", "a compute program")), WaitOwner::TitleThread);
+    }
+
+    #[test]
+    fn a_non_lasting_graphics_wait_takes_no_work_and_a_lasting_one_takes_it() {
+        // The wiring, not only the policy: a wait for a graphics key whose
+        // draws this frame can lose must leave the pipeline in the queue for a
+        // worker. Claiming it here is what compiled seconds on the drawing
+        // thread and made the frame wait for its own compile from zero.
+        let graphics = pending("pixel", "a draw's pixel program");
+        graphics.queue_state.store(REQUESTED, Ordering::Relaxed);
+        assert!(!claim_for_wait(&graphics), "the drawing thread must not take a non-lasting compile");
+        assert_eq!(
+            graphics.queue_state.load(Ordering::Relaxed),
+            REQUESTED,
+            "the pipeline stays the worker's to take"
+        );
+
+        let compute = pending("compute", "a compute program");
+        compute.queue_state.store(REQUESTED, Ordering::Relaxed);
+        assert!(claim_for_wait(&compute), "a compute pipeline is still made by the waiting thread");
+        assert_eq!(compute.queue_state.load(Ordering::Relaxed), MAKING);
+    }
+
+    #[test]
+    fn parked_workers_can_take_demand_without_consuming_speculation() {
+        let mut queue = Queue::new();
+        let speculative = pending("pixel", "speculative");
+        let demand = pending("compute", "demand");
+        assert_eq!(queue.push(&speculative, QUEUED), Some(true));
+        assert!(queue.pop_eligible(7, false).is_none());
+        assert_eq!(queue.push(&demand, REQUESTED), Some(true));
+        assert!(Arc::ptr_eq(&queue.pop_eligible(7, false).unwrap(), &demand));
+        assert!(queue.pop_eligible(7, false).is_none());
+        assert!(Arc::ptr_eq(&queue.pop_eligible(0, true).unwrap(), &speculative));
+    }
+
+    #[test]
+    fn speculation_throttle_has_hysteresis() {
+        assert!(!speculation_slow(false, 40.0));
+        assert!(speculation_slow(false, 43.0));
+        assert!(speculation_slow(true, 40.0));
+        assert!(!speculation_slow(true, 37.0));
+    }
+
+    #[test]
     fn queue_makes_asked_first_then_compute_then_graphics() {
         let mut queue = Queue::new();
         let [v1, c1, v2, c2] =
@@ -2849,10 +2979,11 @@ mod tests {
             assert!(hold_workers_for(logical, ram) >= default_workers_for(logical, ram), "{logical} {ram:?}");
         }
         // Workers 0..9 stay; 9..12 leave once the hold is over, not before.
-        assert!(!leaves(8, 9, false));
-        assert!(!leaves(9, 9, true));
-        assert!(leaves(9, 9, false));
-        assert!(leaves(11, 9, false));
+        assert!(speculation_allowed(0, 2, false, true));
+        assert!(!speculation_allowed(1, 2, false, true));
+        assert!(speculation_allowed(1, 2, false, false));
+        assert!(!speculation_allowed(2, 2, false, false));
+        assert!(speculation_allowed(7, 2, true, true));
     }
 
     #[test]
